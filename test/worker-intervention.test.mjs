@@ -29,6 +29,7 @@ test("Worker wakes identify native questions before submission and relevant mark
     failedLookups = 0,
     submissions = 0;
   const wakes = [],
+    coreWakes = [],
     events = [],
     operations = [];
   const releaseMarker = Promise.withResolvers();
@@ -49,14 +50,20 @@ test("Worker wakes identify native questions before submission and relevant mark
     }
     if (name === "t3_thread_send") {
       if (args.threadId === "supervisor") {
-        wakes.push(
-          JSON.parse(args.message.match(/```json\n([\s\S]+?)\n```/)[1]),
+        const notification = JSON.parse(
+          args.message.match(/```json\n([\s\S]+?)\n```/)[1],
         );
-        if (phase === "after-list-marker") await releaseMarker.promise;
+        if (notification.type === "worker_intervention") {
+          wakes.push(notification);
+          if (phase === "after-list-marker") await releaseMarker.promise;
+        } else coreWakes.push({ notification, args });
       } else submissions++;
       return {
         threadId: args.threadId,
-        messageId: "native-message",
+        messageId:
+          args.threadId === "worker"
+            ? `native-message-${submissions}`
+            : "wake-message",
         runId:
           args.threadId === "worker" && submissions === 2 ? "run-3" : "run-1",
         status: "queued",
@@ -193,7 +200,12 @@ test("Worker wakes identify native questions before submission and relevant mark
     await until(() => wakes.length === 2);
     assert.equal(wakes[1].intervention, "action_required");
     assert.equal(wakes[1].nativeRunId, "run-1");
-    assert.equal(wakes[1].core.submission.assignmentId, "assignment");
+    assert.deepEqual(wakes[1].core.submission, {
+      messageId: "core-message",
+      assignmentId: "assignment",
+      nativeMessageId: "native-message-1",
+      nativeRunId: "run-1",
+    });
     assert.equal(wakes[1].core.runId, "core-run");
     const marked = polls;
     await until(() => polls >= marked + 3);
@@ -219,6 +231,92 @@ test("Worker wakes identify native questions before submission and relevant mark
     assert.equal(wakes[2].intervention, "action_required");
     assert.equal(wakes[2].nativeRunId, "run-4");
     assert.deepEqual(events, ["input_ready"]);
+    // A Core Pause can report the same exception while the Worker wake is still
+    // in flight. A separate scoped Pause must remain independently deliverable.
+    const related = {
+      type: "pause",
+      runId: "core-run",
+      pause: {
+        pauseId: "related-pause",
+        scope: {
+          kind: "issue",
+          issue: {
+            issueNumber: 42,
+            executionId: "execution",
+            stage: "implement",
+            assignmentId: "assignment",
+            nativeSessionReference: "worker",
+            worktree: home,
+          },
+        },
+        state: "active",
+        message: "Worker needs input",
+        operation: "agent",
+        reason: { code: "BLOCKED", message: "Need input" },
+        allowedActions: ["retry", "cancel"],
+        openedAt: "2026-12-10T00:00:00Z",
+      },
+    };
+    const independent = {
+      ...related,
+      pause: {
+        ...related.pause,
+        pauseId: "independent-pause",
+        scope: {
+          kind: "issue",
+          issue: {
+            issueNumber: 43,
+            executionId: "other-execution",
+            stage: "implement",
+            assignmentId: "other-assignment",
+            nativeSessionReference: "other-worker",
+            worktree: join(home, "other-stage"),
+          },
+        },
+      },
+    };
+    await Promise.all([
+      adapter.onCoreNotification(related),
+      adapter.onCoreNotification(independent),
+      adapter.onCoreNotification(structuredClone(related)),
+    ]);
+    assert.equal(coreWakes.length, 2);
+    assert.equal(
+      server.state.abortedToolRequests.filter(
+        ({ name, args }) =>
+          name === "t3_thread_send" &&
+          coreWakes.some(
+            (wake) => wake.args.clientRequestId === args.clientRequestId,
+          ),
+      ).length,
+      0,
+    );
+    for (const notification of [related, independent]) {
+      const wake = coreWakes.find(
+        (wake) =>
+          wake.notification.pause.pauseId === notification.pause.pauseId,
+      );
+      assert.deepEqual(wake.notification, notification);
+      assert.equal(wake.args.threadId, "supervisor");
+      assert.equal(wake.args.mode, "queue");
+    }
+    const workerSignal = wakes[2];
+    assert.equal(workerSignal.core.runId, related.runId);
+    assert.equal(
+      workerSignal.threadId,
+      related.pause.scope.issue.nativeSessionReference,
+    );
+    assert.equal(
+      workerSignal.core.worktree,
+      related.pause.scope.issue.worktree,
+    );
+    assert.deepEqual(workerSignal.core.submission, {
+      assignmentId: related.pause.scope.issue.assignmentId,
+      messageId: "core-message-2",
+      nativeMessageId: "native-message-2",
+      nativeRunId: "run-3",
+    });
+
     phase = "after-list";
     // An independent native wake receipt must not gate observation.
     await until(() => events.length === 2);
@@ -232,6 +330,14 @@ test("Worker wakes identify native questions before submission and relevant mark
         args.message.includes('"nativeRunId": "run-4"'),
     );
     assert.ok(markerWake);
+    assert.equal(
+      new Set(
+        [markerWake.args, ...coreWakes.map((wake) => wake.args)].map(
+          (args) => args.clientRequestId,
+        ),
+      ).size,
+      3,
+    );
     assert.ok(
       !server.state.abortedToolRequests.some(
         ({ args }) => args.clientRequestId === markerWake.args.clientRequestId,

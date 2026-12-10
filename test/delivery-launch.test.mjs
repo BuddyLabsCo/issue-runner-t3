@@ -449,3 +449,47 @@ test("legacy terminalPlugins settings are rejected before saving a draft", async
   assert.equal(await readFile(configPath, "utf8"), original);
   assert.deepEqual(authorized, []);
 });
+
+test("Supervisor role coordinates related Recovery Tasks and rechecks Worker intervention authority", async () => {
+  const role = await readFile(
+    new URL(
+      "../skills/issue-runner-t3/references/supervisor.md",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const recovery = role.split("### Recovery Tasks\n")[1].split("\n### ")[0];
+  assert.match(
+    recovery,
+    /Delegate technical investigation and remediation to Recovery Agents/,
+  );
+  assert.match(recovery, /Worker intervention.*Core Pause.*same exception/);
+  assert.match(recovery, /Reuse the existing Recovery Agent/);
+  assert.match(recovery, /independent exceptions concurrently/);
+  assert.match(
+    recovery,
+    /coordinate overlapping repairs before authorizing changes/i,
+  );
+  assert.match(
+    recovery,
+    /human.*skipping Issues, cancellation, abandonment or delivery scope changes/,
+  );
+  const worker = role.split("### Worker intervention\n")[1].split("\n### ")[0];
+  assert.match(
+    worker,
+    /Correct Worker misunderstandings and resolve answerable requirements questions/,
+  );
+  assert.match(worker, /t3_pending_request\(action: "read".*requestId\)/);
+  assert.match(
+    worker,
+    /t3_pending_request\(action: "respond".*requestId, answers\)/,
+  );
+  assert.match(worker, /reported native run ID still latest and terminal/);
+  assert.match(worker, /clientRequestId/);
+  assert.match(
+    worker,
+    /Repeat the applicable scope and native checks immediately before any write/,
+  );
+  assert.match(worker, /direct them to the Worker Thread/);
+  assert.match(worker, /Core continues observing Handoff/);
+});
