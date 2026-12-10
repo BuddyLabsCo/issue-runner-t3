@@ -1243,6 +1243,8 @@ test("closure retains ownership across busy work and archive failure, and recogn
         entry: fileURLToPath(
           new URL("./fixtures/close-check.mjs", import.meta.url),
         ),
+        // Repeated Windows credential ACL checks can exceed the default timeout.
+        timeout: 90_000,
       },
     );
     assert.equal(result.code, 0, result.output);
