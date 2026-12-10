@@ -2510,6 +2510,8 @@ async function installedWorkerDelivery({
       }
       if (!wakes.length) continue;
       if (status.structuredContent.state === "completed") {
+        // Core status can settle before the asynchronous Supervisor wake arrives.
+        if (!wakes.some((wake) => wake.event === "run_completed")) continue;
         completed = status.structuredContent;
         break;
       }
