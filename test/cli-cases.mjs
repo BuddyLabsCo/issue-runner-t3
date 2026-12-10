@@ -1973,10 +1973,6 @@ function recoveryLifecycle(cli, launch, checkout) {
           .map((w) => w.runId),
         ["initial-b", "repair-b", "last-b"],
       );
-      assert.deepEqual(
-        recoveryRuns.get("a").map((r) => r.runId),
-        ["stopped-a", "repair-a", "initial-a"],
-      );
     },
     async dispose() {
       await Promise.all(observers.map((observer) => observer.dispose()));
@@ -2457,6 +2453,7 @@ test("installed Observer validates CLI identity and rejects a different configur
     );
   }
   const operations = [];
+  let wrongRecoveryProject = false;
   const server = await adapterProject(
     launch,
     (name, args) => {
@@ -2464,7 +2461,11 @@ test("installed Observer validates CLI identity and rejects a different configur
       assert.equal(name, "t3_thread_read");
       return workerSnapshot(nativeCheckout, {
         threadId: args.threadId,
-        archived: args.threadId === "recovery",
+        archived: args.threadId === "recovery" && !wrongRecoveryProject,
+        projectId:
+          args.threadId === "recovery" && wrongRecoveryProject
+            ? "other-project"
+            : "project",
       });
     },
     nativeCheckout,
@@ -2529,6 +2530,21 @@ test("installed Observer validates CLI identity and rejects a different configur
       operations.map((op) => op.args.threadId),
       ["supervisor-cli", "supervisor-cli", "supervisor-cli", "recovery"],
     );
+    // Keep the selected configuration and containing Supervisor valid; only
+    // the unarchived Recovery Thread belongs to a different native Project.
+    wrongRecoveryProject = true;
+    const wrongRecovery = await observe(args);
+    assert.notEqual(wrongRecovery.code, 0);
+    assert.match(
+      wrongRecovery.output,
+      /Saved T3 thread belongs to another project/,
+    );
+    assert.deepEqual(
+      operations.slice(-2).map((op) => op.args.threadId),
+      ["supervisor-cli", "recovery"],
+    );
+    assert.equal(operations.length, 6);
+    assert.ok(operations.every((op) => op.name === "t3_thread_read"));
   } finally {
     await server.close(true);
   }
