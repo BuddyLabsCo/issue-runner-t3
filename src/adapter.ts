@@ -300,6 +300,7 @@ interface OwnedSession {
   latestSubmission?: {
     messageId: string;
     assignmentId: string;
+    nativeMessageId: string;
     nativeRunId: string;
   };
   // Values bound the ordinal of a positively settled submission; undefined is unknown.
@@ -446,6 +447,7 @@ async function sendWorkerMessage(
     session.latestSubmission = {
       messageId: message.messageId,
       assignmentId: message.assignmentId,
+      nativeMessageId: receipt.messageId,
       nativeRunId: receipt.runId,
     };
     messages.set(message.messageId, {

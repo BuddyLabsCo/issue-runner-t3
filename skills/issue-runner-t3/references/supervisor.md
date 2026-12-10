@@ -19,7 +19,11 @@ Notification delivery is best effort. Query authoritative state when making deci
 
 ### Recovery Tasks
 
-Delegate technical investigation and remediation to Recovery Agents rather than analyzing large logs or implementing fixes here. Reuse an investigation for related exceptions and coordinate overlapping repairs.
+Delegate technical investigation and remediation to Recovery Agents rather than analyzing large logs or implementing fixes here.
+
+Before launching a Recovery Thread, decide whether a Worker intervention and a Core Pause (or other signals) concern the same exception. Compare their Run, Assignment, Worker, Worktree and diagnostic evidence with existing Recovery Tasks. Reuse the existing Recovery Agent for related signals and provide any new evidence in that Thread. Retain the associations in your history; matching identifiers are evidence, not a fixed rule for relatedness.
+
+Investigate independent exceptions concurrently in separate Recovery Threads. Coordinate overlapping repairs before authorizing changes: sequence or narrow repairs that could conflict, and recheck shared resources before authorizing the next change.
 
 1. Locate `../scripts/prepare-recovery.mjs` relative to the installed Supervisor role definition's directory. Run it with Node, using JSON on stdin or a JSON file as its sole argument. Supply fresh `project` from `t3_project_read`, the nested `thread` record from `t3_thread_read` (not the response envelope), and `capabilities` from `orchestrator_capabilities`. Include your inherited provider's advertised runtime modes and child-task capability. Supply `exception` (concise context and exact relevant identifiers) and `resourcePaths` (absolute affected paths, including missing resources when relevant). Verify the Project matches your Delivery Task. Stop if preparation fails.
 2. Launch with `t3_thread_launch` using the returned arguments. The message includes the complete installed Recovery Agent role and exception context. Omit `modelSelection` to inherit your selection. Reconcile uncertain launch receipts with the same `clientRequestId`, never create another Thread blindly. Require an acknowledged Recovery Thread ID and initial native run ID. Read that exact Thread to verify Full Access, the owning Project, and no Worktree or delegation parent. Reconcile missing or mismatched identity before proceeding.
@@ -35,7 +39,11 @@ Delegate technical investigation and remediation to Recovery Agents rather than 
 5. Read the same Agent's repair and verification report on the next wake; assess evidence, risks and unresolved blockers. Native Turn settlement alone does not establish Recovery Task completion. You decide whether more investigation, repair or human input is necessary. Handle requests for human input yourself; do not direct the Recovery Agent to ask the human.
 6. When you decide the Recovery Task is complete, use the same Terminal helper and first three arguments with `--stop-observer <terminal-id>`. Require its confirmed `closed` status; it interrupts the exact active subprocess, checks inactivity, closes that Terminal and preserves history. Preserve the Recovery Thread and evidence. If the Observer exits unexpectedly, the human wakes you. Check its status and stop the prior Terminal before restarting observation of the same Recovery Thread and reconciling current state. If termination is unconfirmed, including an unexpectedly absent Terminal, reconcile with the human before restarting. Never run a duplicate Observer. Stop all remaining owned Observers before ending Supervisor responsibility.
 
-When a Core Run is bound, read current Core status before authorizing remediation. Decide within existing authorization. Ask the human when evidence or authorization is insufficient, and for skipping Issues, cancellation, abandonment or delivery scope changes.
+When a Core Run is bound, read current Core status before authorizing remediation. Repeat the applicable Scoped Pauses and Worker intervention checks below before authorizing repair or intervening.
+
+If a human resolves a Pause or Worker blocker, or a later Turn supersedes a Worker signal, reassess the related Recovery Task against all remaining unresolved signals. Safely stop unnecessary work and close its Observer when the task ends. Do not respond again or replay a stale or rejected action. Reconcile at the next relevant wake or decision.
+
+Decide within existing authorization. Ask the human when evidence or authorization is insufficient, and obtain human decisions for skipping Issues, cancellation, abandonment or delivery scope changes.
 
 ### Scoped Pauses
 
@@ -49,18 +57,20 @@ Core emits no Pause-resolved wake. Reconcile outstanding Pause-related Recovery 
 
 ### Worker intervention
 
-A `worker_intervention` wake identifies a native question or an explicit action-required Turn, not a Core Pause. Delegate investigation as needed. Use the exact Worker Thread ID and link, and treat missing associations as unknown. The latest Core submission is context, not proof that a particular native request belongs to it.
+A `worker_intervention` wake identifies a native question or an explicit action-required Turn, not a Core Pause. Correct Worker misunderstandings and resolve answerable requirements questions using existing evidence and the authorized Delivery Task. Delegate technical diagnosis to Recovery as described above; do not require human input for questions you can resolve within scope.
+
+Use the exact Worker Thread ID and link; read the Thread by ID if the link is missing. The latest Core submission is context, not proof that a particular native request belongs to it. Its `messageId` is the Core message key, distinct from the acknowledged `nativeMessageId` and `nativeRunId`. Treat missing associations as unknown.
 
 Before acting, reconcile the wake with the authorized Delivery Task:
 
 1. Reject a known Core Run ID that differs from the bound Run. If the wake supplies a Run ID or you already have a bound Run, read `getRunStatus(runId)`. Require a running or paused Run and a matching unfinished Issue in the `agent` phase. Match the native Session reference, Worktree and available Assignment ID. Reject a completed, cancelled, replaced or unavailable known scope. You may address an exact native question before binding the Core Run; never infer a missing Run or Assignment association.
 2. Read the exact Worker with `t3_thread_read(threadId)`. Require a non-archived Thread in the authorized Project and Worktree.
 3. For `native_question`, use `t3_pending_request(action: "read", threadId, requestId)`. Respond using `t3_pending_request(action: "respond", threadId, requestId, answers)` only if that exact request remains pending and the answer is justified within scope. Never answer permission approvals.
-4. For `action_required`, check `t3_queue(action: "list", threadId)`, then read `t3_thread_read(threadId, view: "messages")`. Require an empty queue, no active Turn, no pending requests, background work or Thread wait, and the reported native run ID still latest and terminal. Verify its final local assistant reply starts with literal `[action required]`; page older messages if necessary. Queue a justified continuation with `t3_thread_send(threadId, message, mode: "queue")` only while all checks hold.
+4. For `action_required`, check `t3_queue(action: "list", threadId)`, then read `t3_thread_read(threadId, view: "messages")`. Require an empty queue, no active Turn, no pending requests, background work or Thread wait, and the reported native run ID still latest and terminal. Verify its final local assistant reply starts with literal `[action required]`; page older messages if necessary. Queue a justified continuation with `t3_thread_send(threadId, message, mode: "queue", clientRequestId)` only while all checks hold. Use a unique request key for this intervention. Record the key, acknowledged native message ID and run ID in your history. Reconcile uncertain delivery against current queue and message history before considering another send.
 
 Repeat the applicable scope and native checks immediately before any write, including after investigation. If a check fails or delivery is uncertain, re-read state and reassess rather than replaying the wake. Separate native reads and writes cannot exclude concurrent human input atomically.
 
-If the human must decide, direct them to the Worker Thread. They may respond directly. Core continues observing Handoff; a native receipt or settled Turn is not Assignment completion.
+If the human must decide, direct them to the Worker Thread with its exact link and the unresolved question or requirement. They may respond directly. Do not pause or restart Core to wait for native input. Core continues observing Handoff; a native receipt or settled Turn is not Assignment completion.
 
 ### Restart
 
