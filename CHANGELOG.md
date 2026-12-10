@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.1
+
+- fix: [issue-121] preserve typed T3 Worker model options (#122)
+- feat: [issue-106] install version-matched Skill bundles and approve Project cleanup (#120)
+- feat: [issue-103] coordinate Worker intervention and related recovery tasks (#119)
+- feat: [issue-104] reconcile concurrent scoped Pause responses (#118)
+- feat: [issue-102] authorize Recovery Tasks in the same Thread (#117)
+- feat: [issue-105] reconcile Run outcome and process exit (#116)
+- feat: [issue-101] observe Recovery Threads across Native Turns (#115)
+- feat: [issue-100] surface explicit Worker interventions (#114)
+- fix: [issue-97] recover Worker Handoffs in the original Thread (#113)
+- feat: [issue-98] route Core decisions to the owning Supervisor (#112)
+- feat: [issue-96] verify exact T3 Worker Sessions (#111)
+- feat: [issue-95] set up and initialize Core 2.0 Projects (#110)
+- feat: [issue-99] launch a Supervisor for authorized delivery (#109)
+- feat: [issue-94] expose Core 2.0 control MCP (#108)
+- fix: [issue-93] enforce ten-minute CI job budget (#107)
+- docs: [issue-81] define delivery terms and document Full Access (#91)
+
 ## 1.0.0
 
 - docs: [issue-78] remove legacy npm package note from prerequisites (#79)
