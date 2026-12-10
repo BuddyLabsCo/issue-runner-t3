@@ -18,12 +18,10 @@ export async function configureDeliveryProject(
     issueList: [7],
   });
   for (const profile of Object.values(config.agents)) {
-    if (Object.hasOwn(profile, "agent")) profile.agent = "t3";
     profile.start = `t3 start --provider fixture --model ${model}`;
     profile.resume = "t3 resume {sessionref}";
   }
-  if (endpoint)
-    (config.platformAdapter ?? config.terminalPlugins).mcpUrl = endpoint;
+  if (endpoint) config.platformAdapter.mcpUrl = endpoint;
   const original = stringify(config);
   await writeFile(configPath, original);
   await core.loadProject(launch, "demo", {

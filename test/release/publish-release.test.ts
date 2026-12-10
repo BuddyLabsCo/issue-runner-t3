@@ -379,7 +379,7 @@ await posixTest(
 );
 
 await posixTest(
-  "a tarball without its root Enhancement export is rejected",
+  "a tarball without its root Platform Adapter export is rejected",
   (t) => {
     const fixture = createPublishFixture(t, {
       ...readyPackage,
@@ -390,7 +390,7 @@ await posixTest(
       "publish-release",
       publishEnvironment(merge, tarball),
     );
-    assert.match(result.stderr, /must export the bundled T3 Enhancement/);
+    assert.match(result.stderr, /must export the bundled T3 Platform Adapter/);
     assert.equal(
       fixture.calls("npm").filter(({ args }) => args[0] === "publish").length,
       0,
@@ -489,10 +489,7 @@ await posixTest(
 // Inventory is validated before registry, tag or Release writes.
 for (const missing of [
   "dist/cli.js",
-  "dist/terminal.js",
-  "dist/enhancement.js",
-  "dist/pause-guidance.js",
-  "prompts/runner-pause-guidance.md",
+  "dist/adapter.js",
   "skills/issue-runner-t3/SKILL.md",
   "skills/issue-runner-t3/scripts/launch-terminal.mjs",
 ]) {

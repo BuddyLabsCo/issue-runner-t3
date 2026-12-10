@@ -17,10 +17,6 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMap, parseDocument } from "yaml";
 import { callMcp } from "../../../dist/authorization.js";
 import { normalizeEndpoint } from "../../../dist/credentials.js";
-import {
-  enhancementSettings,
-  pauseGuidanceEnabled,
-} from "../../../dist/t3-config.js";
 
 const positiveIssue = (number) => Number.isSafeInteger(number) && number > 0;
 
@@ -378,20 +374,11 @@ export async function prepareDelivery(
     selection,
   );
   validateProfiles(config, capabilities, thread);
-  // Use the endpoint field consumed by the installed Core contract. Core 2.0
-  // uses platformAdapter; the currently pinned Core 1.x uses terminalPlugins.
-  const endpointSettings = config.platformAdapter ?? config.terminalPlugins;
-  if (config.platformAdapter === undefined && effective.has("platformAdapter"))
-    throw new Error(
-      "platformAdapter requires Core 2.0; use terminalPlugins for the installed Core version.",
-    );
-  if (config.platformAdapter !== undefined && effective.has("terminalPlugins"))
+  // Core 2.0 ignores the former terminalPlugins settings. Reject them rather
+  // than silently authorizing the default endpoint.
+  if (effective.has("terminalPlugins"))
     throw new Error("Use platformAdapter with Core 2.0, not terminalPlugins.");
-  if (config.platformAdapter === undefined) {
-    pauseGuidanceEnabled(endpointSettings?.pauseGuidance);
-    enhancementSettings(endpointSettings?.enhancements);
-  }
-  await authorize(normalizeEndpoint(endpointSettings?.mcpUrl), thread);
+  await authorize(normalizeEndpoint(config.platformAdapter.mcpUrl), thread);
   const command = `issue-runner-t3 run --project=${projectKey} ${selected.args.join(" ")}`;
   const roleDefinitionPath = fileURLToPath(
     new URL("../references/supervisor.md", import.meta.url),

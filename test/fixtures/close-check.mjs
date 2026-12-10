@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
-import { createT3Terminal } from "../../dist/terminal.js";
+import { createPlatformAdapter } from "../../dist/adapter.js";
 
 const [endpoint, ...errors] = process.argv.slice(2);
-const terminal = await createT3Terminal(endpoint, "launcher");
-const { handle } = await terminal.createTab({
+const adapter = await createPlatformAdapter({ mcpUrl: endpoint });
+const { handle, nativeSessionReference } = await adapter.startSession({
   cwd: process.cwd(),
-  env: {},
   label: "test",
-  submitKey: "Enter",
+  command: "t3 start --provider codex --model test",
+  signal: new AbortController().signal,
 });
-assert.equal(
-  await terminal.execute(handle, "t3 start --provider codex --model test"),
-  "task",
-);
+assert.equal(nativeSessionReference, "task");
 for (const error of errors)
-  await assert.rejects(terminal.closeTab(handle), new RegExp(error));
-await terminal.closeTab(handle);
-await assert.rejects(terminal.closeTab(handle), /Unknown T3 task handle/);
+  await assert.rejects(adapter.closeSession(handle), new RegExp(error));
+await adapter.closeSession(handle);
+await adapter.closeSession(handle);
+await adapter.dispose();

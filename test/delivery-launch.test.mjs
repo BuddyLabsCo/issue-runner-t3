@@ -113,8 +113,7 @@ test("a Worktree request prepares the owning Project and transfers edited settin
   } = await fixture(t);
   config.agents.implement.start =
     "t3 start --provider fixture --model new --option effort=high";
-  (config.platformAdapter ?? config.terminalPlugins).mcpUrl =
-    "http://127.0.0.1:4545/mcp";
+  config.platformAdapter.mcpUrl = "http://127.0.0.1:4545/mcp";
   config.workflow.review = false;
   const launch = await prepareDelivery(
     { ...request, originalConfigYaml: original, configYaml: stringify(config) },
@@ -370,8 +369,7 @@ test("invalid effective Core and T3 settings never overwrite the original config
     ],
     [
       (draft) => {
-        (draft.platformAdapter ?? draft.terminalPlugins).mcpUrl =
-          "http://example.com/mcp";
+        draft.platformAdapter.mcpUrl = "http://example.com/mcp";
       },
       /MCP URL/,
     ],
@@ -412,7 +410,7 @@ test("an unadvertised or mismatched capability snapshot cannot authorize deliver
   assert.equal(await readFile(configPath, "utf8"), original);
 });
 
-test("invalid T3 terminal settings are rejected before saving a draft", async (t) => {
+test("legacy terminalPlugins settings are rejected before saving a draft", async (t) => {
   const {
     request,
     config,
@@ -422,66 +420,24 @@ test("invalid T3 terminal settings are rejected before saving a draft", async (t
     authorize,
     authorized,
   } = await fixture(t);
-  const cases = [
-    [
-      { pauseGuidance: "yes" },
-      /terminalPlugins\.pauseGuidance must be a boolean/,
-    ],
-    [
-      { enhancements: { retryLimit: -1 } },
-      /retryLimit must be a nonnegative integer/,
-    ],
-    [
-      { enhancements: { handoffRecoveryDelaySeconds: -1 } },
-      /handoffRecoveryDelaySeconds must be finite nonnegative seconds/,
-    ],
-    [{ enhancements: { logLevel: "debug" } }, /logLevel must be error or info/],
-  ];
-  for (const [settings, error] of cases) {
-    const draft = {
-      ...config,
-      terminalPlugins: { ...config.terminalPlugins, ...settings },
-    };
-    await assert.rejects(
-      () =>
-        prepareDelivery(
-          {
-            ...request,
-            originalConfigYaml: original,
-            configYaml: stringify(draft),
-          },
-          tracker,
-          authorize,
-        ),
-      config.platformAdapter === undefined ? error : /Use platformAdapter/,
-    );
-    assert.equal(await readFile(configPath, "utf8"), original);
-  }
-  assert.deepEqual(authorized, []);
-  if (config.terminalPlugins !== undefined) {
-    const draft = {
-      ...config,
-      terminalPlugins: {
-        ...config.terminalPlugins,
-        pauseGuidance: false,
-        enhancements: {
-          retryLimit: 0,
-          handoffRecoveryDelaySeconds: 0.25,
-          logLevel: "info",
+  const draft = {
+    ...config,
+    terminalPlugins: { mcpUrl: "http://127.0.0.1:4545/mcp" },
+  };
+  delete draft.platformAdapter;
+  await assert.rejects(
+    () =>
+      prepareDelivery(
+        {
+          ...request,
+          originalConfigYaml: original,
+          configYaml: stringify(draft),
         },
-      },
-    };
-    const launch = await prepareDelivery(
-      {
-        ...request,
-        originalConfigYaml: original,
-        configYaml: stringify(draft),
-      },
-      tracker,
-      authorize,
-    );
-    const saved = await readFile(configPath, "utf8");
-    assert.deepEqual(parse(saved).terminalPlugins, draft.terminalPlugins);
-    assert.ok(launch.message.includes(saved));
-  }
+        tracker,
+        authorize,
+      ),
+    /Use platformAdapter/,
+  );
+  assert.equal(await readFile(configPath, "utf8"), original);
+  assert.deepEqual(authorized, []);
 });

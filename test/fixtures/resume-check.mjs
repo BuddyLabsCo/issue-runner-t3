@@ -1,29 +1,25 @@
 import assert from "node:assert/strict";
-import { createT3Terminal } from "../../dist/terminal.js";
+import { createPlatformAdapter } from "../../dist/adapter.js";
 
 const [endpoint, expectedError] = process.argv.slice(2);
-const terminal = await createT3Terminal(endpoint, "launcher");
-const { handle, io } = await terminal.createTab({
-  cwd: process.cwd(),
-  env: {},
-  label: "issue-42 fix review r1",
-  submitKey: "Enter",
-});
+const adapter = await createPlatformAdapter({ mcpUrl: endpoint });
+const resume = () =>
+  adapter.resumeSession({
+    cwd: process.cwd(),
+    label: "issue-42 fix review r1",
+    command: "t3 resume saved-thread",
+    nativeSessionReference: "saved-thread",
+    signal: new AbortController().signal,
+  });
 if (expectedError) {
-  await assert.rejects(
-    terminal.execute(handle, "t3 resume saved-thread"),
-    (error) => {
-      assert.match(error.message, new RegExp(expectedError, "i"));
-      assert.match(error.message, /\bq\b/);
-      return true;
-    },
-  );
-  await assert.rejects(io.submitText("must not deliver"), /not bound/);
-  await terminal.closeTab(handle);
+  await assert.rejects(resume(), new RegExp(expectedError, "i"));
 } else {
-  assert.equal(
-    await terminal.execute(handle, "t3 resume saved-thread"),
-    "saved-thread",
-  );
-  await io.submitText("Review fix");
+  const { handle, nativeSessionReference } = await resume();
+  assert.equal(nativeSessionReference, "saved-thread");
+  await adapter.sendMessage(handle, {
+    messageId: "core-message",
+    assignmentId: "assignment",
+    text: "Review fix",
+  });
 }
+await adapter.dispose();

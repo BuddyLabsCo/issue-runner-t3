@@ -35,18 +35,19 @@ If a required parameter is missing, ambiguous, or invalid, resolve it before `in
 ## `$issue-runner-t3 init`
 
 1. If `<launchDirectory>/<projectKey>/config.yaml` exists, provide clickable absolute file links in the chat for `config.yaml` and each existing User Prompt (`prompts/implement.md`, `prompts/review.md`, `prompts/documentation.md`). Report any missing User Prompts and stop without modifying existing files.
-2. Run `issue-runner-t3 init --project <projectKey>` from `launchDirectory`, passing `--mcp-url <mcpUrl>` for a nondefault endpoint. If initialization fails, report the error and stop. Leave all files as they are.
+2. Run `issue-runner-t3 init --project <projectKey>` from `launchDirectory`. If initialization fails, report the error and stop. Leave all files as they are.
 3. Fill in `config.yaml` using the prepared parameters. Leave all other defaults and comments unchanged.
    ```yaml
    repository: <repository>
    checkout: <checkout>
    issueLabel: ""
+   platformAdapter:
+     mcpUrl: <mcpUrl>
    tracker:
      reservationLabel: t3:reserved
    ```
    Apply the following to all five profiles under `agents` (`implement`, `review`, `ciRepair`, `conflictRepair`, `documentation`):
    ```yaml
-   agent: t3
    start: <agentStart>
    resume: 't3 resume {sessionref}'
    ```
@@ -62,7 +63,7 @@ If a required parameter is missing, ambiguous, or invalid, resolve it before `in
 ## `$issue-runner-t3 run`
 
 1. Identify the authorized Delivery Task from the conversation. Require Full Access and a verified owning Project, even when invoked from a Worktree. Resolve ambiguity or a change to delivery scope with the human. Do not request a second approval for authorized delivery, config edits, or Supervisor launch.
-2. Inspect the Project config and User Prompts. Verify repository and checkout identity. Read the installed Core configuration template and applicable documentation to identify supported settings and defaults. The T3 endpoint is `platformAdapter.mcpUrl` in Core 2.0 (`terminalPlugins.mcpUrl` in Core 1.x), defaulting to `http://127.0.0.1:3773/mcp`. Stop on missing prerequisites or unresolved mismatches.
+2. Inspect the Project config and User Prompts. Verify repository and checkout identity. Read the installed Core configuration template and applicable documentation to identify supported settings and defaults. Use `platformAdapter.mcpUrl` for the T3 endpoint (default: `http://127.0.0.1:3773/mcp`). Stop on missing prerequisites or unresolved mismatches.
 3. Decide which supported config settings to change within the authorized Delivery Task, including Worker profiles and workflow settings. Preserve unrelated settings, repository/checkout identity and User Prompts. Do not expand the authorized delivery scope through settings, selection, or merge flags. Prepare the revised YAML as a draft without writing the Project file. Check the final Worker profiles against advertised T3 providers, models and options; query `orchestrator_capabilities` with a search if the catalog is incomplete. Leave `issueList` to the selection below.
 
 | Requested work | Selection JSON | `issueList` effect | Core selector |

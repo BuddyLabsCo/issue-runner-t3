@@ -11,10 +11,9 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | `orchestrator_capabilities` | Current calling thread | Invoking thread and inherited provider/model/options |
 | `t3_project_read` | `projectId` | Project workspace root |
 | `t3_project_list` | `limit: 1` | Authorization check |
-| `t3_thread_read` | `threadId` | Thread identity, Project, Worktree and Run status |
-| `t3_thread_read` | `threadId`, `view: "messages"`, `runLimit: 50`, optional `beforePosition`, `itemId`, `textOffset` | Observe Runs and read assistant replies |
+| `t3_thread_read` | `threadId` | Thread identity, Project, Worktree and Native Turn status |
 | `t3_thread_launch` | `projectId`, `title`, `modelSelection`, `workspaceStrategy`, `clientRequestId` | Create an idle task thread |
-| `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Assignment, recovery or diagnostic prompts |
+| `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages |
 | `t3_queue` | `threadId`, `action: "list"`, `limit: 1` | Check for queued turns |
 | `t3_thread_organize` | `threadId`, `action: "unarchive"` or `"archive"` | Reopen or archive threads |
 | `t3_thread_update` | `threadId`, `action: "rename"`, `title` | Rename threads |
@@ -78,7 +77,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant P as T3 plugin
+    participant P as T3 Adapter
     participant T as Native T3
     P->>T: t3_thread_read (launcher threadId)
     T-->>P: Project ID
@@ -91,38 +90,15 @@ sequenceDiagram
     Note over P,T: Delivery acknowledgement, not task completion
 ```
 
-### Observe a task thread
-
-```mermaid
-sequenceDiagram
-    participant E as Enhancement
-    participant T as Native T3
-    loop Poll every 5s
-        E->>T: t3_thread_read (view messages, runLimit 50)
-        T-->>E: Thread, recentRuns, items, earlierPosition
-        opt Inactive completed/interrupted Run
-            loop Until latest assistant reply found
-                E->>T: t3_thread_read (beforePosition)
-                T-->>E: Earlier items
-            end
-            loop While reply text is truncated
-                E->>T: t3_thread_read (itemId, textOffset)
-                T-->>E: Text chunk, nextTextOffset
-            end
-        end
-    end
-    Note over E,T: Retry failed observations after 10s
-```
-
 ### Resume a native thread
 
 ```mermaid
 sequenceDiagram
-    participant P as T3 plugin
+    participant P as T3 Adapter
     participant T as Native T3
     P->>T: t3_thread_read (saved threadId)
-    T-->>P: Project, Worktree, Run status
-    Note over P: Require exact identity and inactive Run
+    T-->>P: Project, Worktree, Native Turn status
+    Note over P: Require exact identity and inactive Native Turn
     P->>T: t3_queue (list, limit 1)
     T-->>P: Empty queue
     P->>T: t3_thread_read (same threadId)
@@ -141,14 +117,14 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant P as T3 plugin
+    participant P as T3 Adapter
     participant T as Native T3
     P->>T: t3_thread_read (owned threadId)
     alt Already archived or thread_not_found
         T-->>P: Archived state or not found
     else Present and unarchived
         T-->>P: Thread state
-        Note over P: Require inactive Run
+        Note over P: Require inactive Native Turn
         P->>T: t3_queue (list, limit 1)
         T-->>P: Empty queue
         P->>T: t3_thread_read (same threadId)
@@ -160,23 +136,6 @@ sequenceDiagram
     end
 ```
 
-### Retry uncertain create/send requests
+### Handle uncertain create/send requests
 
-```mermaid
-sequenceDiagram
-    participant P as T3 plugin
-    participant T as Native T3
-    loop Up to three attempts, 10s deadline each
-        P->>T: tools/call (same token and clientRequestId)
-        alt Acknowledged
-            T-->>P: Tool result
-            Note over P: Stop retries
-        else Definitive rejection
-            T-->>P: Error
-            Note over P: Stop retries
-        else Uncertain outcome
-            T--xP: Timeout, disconnect, malformed receipt or orchestration_error
-            Note over P: Wait 5s before retry
-        end
-    end
-```
+The Adapter requires valid native receipts and reports uncertain outcomes to Core. It does not replay a Worker launch or message submission after an uncertain outcome. The message's Core `messageId` is the T3 `clientRequestId`.
