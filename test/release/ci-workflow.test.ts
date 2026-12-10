@@ -18,6 +18,8 @@ interface Job {
   if?: string;
   needs?: string;
   "runs-on": string;
+  "timeout-minutes"?: number;
+  "continue-on-error"?: boolean;
   permissions?: Record<string, string>;
   outputs?: Record<string, string>;
   strategy?: Record<string, unknown>;
@@ -150,6 +152,8 @@ await test("Release PRs retain Ubuntu and Windows CI before merge", () => {
     matrix: { os: ["ubuntu-latest", "windows-latest"] },
   });
   assert.equal(checks["runs-on"], "${{ matrix.os }}");
+  assert.equal(checks["timeout-minutes"], 10);
+  assert.equal(checks["continue-on-error"], undefined);
   assert.equal(checks.permissions, undefined);
   assert.deepEqual(checks.steps, [
     { uses: "actions/checkout@v7" },
