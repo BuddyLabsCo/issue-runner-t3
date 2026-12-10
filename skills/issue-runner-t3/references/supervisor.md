@@ -21,8 +21,14 @@ Read current Core status before authorizing remediation and before responding to
 
 A `worker_intervention` wake identifies a native question or an explicit action-required Turn, not a Core Pause. Delegate investigation as needed. Use the exact Worker Thread ID and link, and treat missing associations as unknown. The latest Core submission is context, not proof that a particular native request belongs to it.
 
-- For `native_question`, use `t3_pending_request(action: "read", threadId, requestId)`. If the request is still pending and you have a justified answer within scope, re-read it immediately before `t3_pending_request(action: "respond", threadId, requestId, answers)`. If already resolved or rejected, recheck rather than resubmit. Never answer permission approvals.
-- For `action_required`, use `t3_thread_read(threadId, view: "messages")`. Verify the reported native run ID is still the latest settled Turn and its final local assistant reply still begins with literal `[action required]`. Page older messages if necessary. Before sending, recheck Thread state and the queue with `t3_queue(action: "list", threadId)`. If a later Turn or pending work supersedes the blocker, do not send. Otherwise queue a justified continuation using `t3_thread_send(threadId, message, mode: "queue")`. Re-read state on rejection or uncertain delivery; do not blindly replay.
+Before acting, reconcile the wake with the authorized Delivery Task:
+
+1. Reject a known Core Run ID that differs from the bound Run. If the wake supplies a Run ID or you already have a bound Run, read `getRunStatus(runId)`. Require a running or paused Run and a matching unfinished Issue in the `agent` phase. Match the native Session reference, Worktree and available Assignment ID. Reject a completed, cancelled, replaced or unavailable known scope. You may address an exact native question before binding the Core Run; never infer a missing Run or Assignment association.
+2. Read the exact Worker with `t3_thread_read(threadId)`. Require a non-archived Thread in the authorized Project and Worktree.
+3. For `native_question`, use `t3_pending_request(action: "read", threadId, requestId)`. Respond using `t3_pending_request(action: "respond", threadId, requestId, answers)` only if that exact request remains pending and the answer is justified within scope. Never answer permission approvals.
+4. For `action_required`, check `t3_queue(action: "list", threadId)`, then read `t3_thread_read(threadId, view: "messages")`. Require an empty queue, no active Turn, no pending requests, background work or Thread wait, and the reported native run ID still latest and terminal. Verify its final local assistant reply starts with literal `[action required]`; page older messages if necessary. Queue a justified continuation with `t3_thread_send(threadId, message, mode: "queue")` only while all checks hold.
+
+Repeat the applicable scope and native checks immediately before any write, including after investigation. If a check fails or delivery is uncertain, re-read state and reassess rather than replaying the wake. Separate native reads and writes cannot exclude concurrent human input atomically.
 
 If the human must decide, direct them to the Worker Thread. They may respond directly. Core continues observing Handoff; a native receipt or settled Turn is not Assignment completion.
 

@@ -740,8 +740,8 @@ async function reconcileHistoricalRun(
 function messageBlocker(
   snapshot: ThreadSnapshot,
   runId: string,
-): boolean | "action_required" | undefined {
-  if (!Array.isArray(snapshot.items)) return true;
+): "unconfirmed" | "action_required" | "ready" | "earlier_page" {
+  if (!Array.isArray(snapshot.items)) return "unconfirmed";
   const last = snapshot.items
     .filter(
       (item) =>
@@ -754,10 +754,10 @@ function messageBlocker(
     .sort((a, b) => b.position - a.position)[0];
   if (last)
     return typeof last.text !== "string"
-      ? true
+      ? "unconfirmed"
       : last.text.startsWith("[action required]")
         ? "action_required"
-        : false;
+        : "ready";
   // If the message page contains the Turn's prompt, any later reply would be on this page.
   if (
     snapshot.items.some(
@@ -769,13 +769,13 @@ function messageBlocker(
         !item.subagentId,
     )
   )
-    return false;
+    return "ready";
   if (
     snapshot.earlierPosition === null ||
     (snapshot.earlierPosition === undefined && snapshot.hasMore === false)
   )
-    return false;
-  return undefined;
+    return "ready";
+  return "earlier_page";
 }
 
 async function readObservedThread(
@@ -863,11 +863,18 @@ async function confirmReadyTurn(
     "activity",
   );
   if (first.thread.archived !== false) return;
+  // Preserve verified settlement even if the independent question lookup fails.
+  rememberTerminalRuns(first, pendingRuns);
   // Exact native questions are actionable even without a Core submission.
-  await reportPendingQuestions(endpoint, session, first, report);
+  try {
+    await reportPendingQuestions(endpoint, session, first, report);
+  } catch (error) {
+    if (error instanceof ThreadNotFoundError) throw error;
+    signal.throwIfAborted();
+    // Retry the lookup on a later poll; the activity snapshot still suppresses readiness.
+  }
   // No relevant settled Turn before the first acknowledged Core submission.
   if (![...messages.values()].at(-1)) return;
-  rememberTerminalRuns(first, pendingRuns);
   const turn = settledTurn(first);
   if (!turn || turn.ordinal <= lastOrdinal) return;
   if (!submissionsSettled(pendingRuns, turn.ordinal))
@@ -899,15 +906,20 @@ async function confirmReadyTurn(
     )
       return;
     const blocker = messageBlocker(page, turn.id);
-    if (blocker === "action_required") {
-      report(session, page, {
-        intervention: "action_required",
-        nativeRunId: turn.id,
-      });
-      return;
+    switch (blocker) {
+      case "action_required":
+        report(session, page, {
+          intervention: "action_required",
+          nativeRunId: turn.id,
+        });
+        return;
+      case "unconfirmed":
+        return;
+      case "ready":
+        return { ...turn, revision };
+      case "earlier_page":
+        break;
     }
-    if (blocker !== undefined)
-      return blocker ? undefined : { ...turn, revision };
     const cursor = page.earlierPosition;
     if (
       typeof cursor !== "number" ||

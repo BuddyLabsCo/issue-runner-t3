@@ -25,11 +25,15 @@ test("Worker wakes identify native questions before submission and relevant mark
   process.env.T3CODE_THREAD_ID = "supervisor";
   execFileSync("git", ["init", "-b", "main", home], { stdio: "pipe" });
   let phase = "approval",
-    polls = 0;
+    polls = 0,
+    failedLookups = 0,
+    submissions = 0;
   const wakes = [],
-    events = [];
+    events = [],
+    operations = [];
   const releaseMarker = Promise.withResolvers();
   const server = await substitute(async (name, args) => {
+    operations.push({ name, args });
     if (name === "t3_project_read")
       return { id: "project", workspaceRoot: home };
     if (name === "t3_thread_read" && args.threadId === "supervisor")
@@ -37,6 +41,10 @@ test("Worker wakes identify native questions before submission and relevant mark
     if (name === "t3_queue") return { items: [], nextCursor: null };
     if (name === "t3_pending_request") {
       assert.deepEqual(args, { threadId: "worker", action: "list" });
+      if (phase === "failed-list") {
+        failedLookups++;
+        return { code: "orchestration_error", message: "temporary failure" };
+      }
       return { requestIds: phase === "question" ? ["question-1"] : [] };
     }
     if (name === "t3_thread_send") {
@@ -45,19 +53,26 @@ test("Worker wakes identify native questions before submission and relevant mark
           JSON.parse(args.message.match(/```json\n([\s\S]+?)\n```/)[1]),
         );
         if (phase === "marker") await releaseMarker.promise;
-      }
+      } else submissions++;
       return {
         threadId: args.threadId,
         messageId: "native-message",
-        runId: "run-1",
+        runId:
+          args.threadId === "worker" && submissions === 2 ? "run-3" : "run-1",
         status: "queued",
         delivery: "queued",
       };
     }
     assert.equal(name, "t3_thread_read");
     if (args.view === "activity") polls++;
-    const settled = ["marker", "ordinary"].includes(phase);
-    const runId = phase === "ordinary" ? "run-2" : "run-1";
+    const settled = ["marker", "ordinary", "after-list"].includes(phase);
+    const failed = phase === "failed-list";
+    const runId =
+      failed || phase === "after-list"
+        ? "run-4"
+        : phase === "ordinary"
+          ? "run-2"
+          : "run-1";
     return {
       thread: {
         threadId: "worker",
@@ -67,27 +82,41 @@ test("Worker wakes identify native questions before submission and relevant mark
         worktreePath: home,
         parentThreadId: null,
         archived: false,
-        activeRunId: phase === "question" ? "unrelated-active" : null,
-        latestRunId: settled ? runId : null,
+        activeRunId: failed
+          ? runId
+          : phase === "question"
+            ? "unrelated-active"
+            : null,
+        latestRunId: settled || failed ? runId : null,
         status: settled
           ? "completed"
-          : phase === "question"
+          : phase === "question" || failed
             ? "waiting"
             : "idle",
-        pendingRequestCount: ["question", "approval"].includes(phase) ? 1 : 0,
+        pendingRequestCount: ["question", "approval", "failed-list"].includes(
+          phase,
+        )
+          ? 1
+          : 0,
       },
       recentRuns: settled
         ? [
             {
               runId,
-              ordinal: phase === "ordinary" ? 2 : 1,
+              ordinal:
+                phase === "after-list" ? 4 : phase === "ordinary" ? 2 : 1,
               status: "completed",
             },
             ...(phase === "ordinary"
               ? [{ runId: "run-1", ordinal: 1, status: "completed" }]
               : []),
           ]
-        : [],
+        : failed
+          ? [
+              { runId: "run-4", ordinal: 4, status: "waiting" },
+              { runId: "run-3", ordinal: 3, status: "completed" },
+            ]
+          : [],
       items: settled
         ? [
             {
@@ -167,6 +196,53 @@ test("Worker wakes identify native questions before submission and relevant mark
     // An independent native wake receipt must not gate observation.
     await until(() => events.length === 1);
     assert.deepEqual(events, ["input_ready"]);
+    assert.equal(wakes.length, 2);
+    await adapter.sendMessage(handle, {
+      messageId: "core-message-2",
+      assignmentId: "assignment",
+      text: "Continue",
+    });
+    phase = "failed-list";
+    // The acknowledged submission is visible as settled only during failed lookups.
+    await until(() => failedLookups >= 2);
+    assert.deepEqual(events, ["input_ready"]);
+    phase = "after-list";
+    await until(() => events.length === 2);
+    assert.deepEqual(events, ["input_ready", "input_ready"]);
+    assert.equal(wakes.length, 2);
+    // The marker wake remains stalled; cleanup must abort it, not wait for its receipt.
+    const markerWake = operations.find(
+      ({ name, args }) =>
+        name === "t3_thread_send" &&
+        args.threadId === "supervisor" &&
+        args.message.includes('"intervention": "action_required"'),
+    );
+    assert.ok(markerWake);
+    assert.ok(
+      !server.state.abortedToolRequests.some(
+        ({ args }) => args.clientRequestId === markerWake.args.clientRequestId,
+      ),
+    );
+    assert.equal(
+      await Promise.race([
+        adapter.dispose().then(() => "disposed"),
+        delay(3000, "timed out", { ref: false }),
+      ]),
+      "disposed",
+    );
+    await until(() =>
+      server.state.abortedToolRequests.some(
+        ({ name, args }) =>
+          name === "t3_thread_send" &&
+          args.clientRequestId === markerWake.args.clientRequestId,
+      ),
+    );
+    const stopped = operations.length;
+    phase = "question";
+    await delay(750);
+    assert.equal(operations.length, stopped);
+    assert.ok(!operations.some(({ name }) => name === "t3_thread_organize"));
+    assert.deepEqual(events, ["input_ready", "input_ready"]);
     assert.equal(wakes.length, 2);
   } finally {
     releaseMarker.resolve();
