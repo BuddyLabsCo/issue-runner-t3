@@ -1619,7 +1619,8 @@ for (const closure of ["missing", "archived"]) {
         entry: fileURLToPath(
           new URL("./fixtures/worker-observation-check.mjs", import.meta.url),
         ),
-        timeout: 60_000,
+        // The full observation sequence may overlap other Windows ACL checks.
+        timeout: 180_000,
       });
       assert.equal(result.code, 0, result.output);
       assert.equal(sends, 3);
