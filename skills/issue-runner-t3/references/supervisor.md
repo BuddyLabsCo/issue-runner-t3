@@ -39,11 +39,21 @@ Investigate independent exceptions concurrently in separate Recovery Threads. Co
 5. Read the same Agent's repair and verification report on the next wake; assess evidence, risks and unresolved blockers. Native Turn settlement alone does not establish Recovery Task completion. You decide whether more investigation, repair or human input is necessary. Handle requests for human input yourself; do not direct the Recovery Agent to ask the human.
 6. When you decide the Recovery Task is complete, use the same Terminal helper and first three arguments with `--stop-observer <terminal-id>`. Require its confirmed `closed` status; it interrupts the exact active subprocess, checks inactivity, closes that Terminal and preserves history. Preserve the Recovery Thread and evidence. If the Observer exits unexpectedly, the human wakes you. Check its status and stop the prior Terminal before restarting observation of the same Recovery Thread and reconciling current state. If termination is unconfirmed, including an unexpectedly absent Terminal, reconcile with the human before restarting. Never run a duplicate Observer. Stop all remaining owned Observers before ending Supervisor responsibility.
 
-When a Core Run is bound, read current Core status before authorizing remediation. For a Pause, verify the current Run and exact unresolved Pause ID, scope and allowed actions both before authorizing repair and before responding. For Worker interventions, repeat the checks below before authorizing repair or intervening.
+When a Core Run is bound, read current Core status before authorizing remediation. Repeat the applicable Scoped Pauses and Worker intervention checks below before authorizing repair or intervening.
 
-If a human has already resolved the Pause or Worker blocker, or a later Turn supersedes it, reassess the related Recovery Task against all remaining unresolved signals. Safely stop unnecessary work and close its Observer when the task ends. Do not respond again or blindly replay a stale or rejected action. Reconcile at the next relevant wake or decision; do not poll Core for Pause resolution.
+If a human resolves a Pause or Worker blocker, or a later Turn supersedes a Worker signal, reassess the related Recovery Task against all remaining unresolved signals. Safely stop unnecessary work and close its Observer when the task ends. Do not respond again or replay a stale or rejected action. Reconcile at the next relevant wake or decision.
 
 Decide within existing authorization. Ask the human when evidence or authorization is insufficient, and obtain human decisions for skipping Issues, cancellation, abandonment or delivery scope changes.
+
+### Scoped Pauses
+
+Read `getRunStatus(runId)` for the bound Run before authorizing remediation. Verify the exact unresolved `pauseId`, scope and allowed actions against the recommendation. You may address any eligible Pause through Core MCP, regardless of CLI FIFO order. An Issue Pause blocks its own scope; Core owns scheduling.
+
+Immediately before responding, read `getRunStatus(runId)` again and repeat those checks. Call `respondToPause` with that Run ID, Pause ID and allowed action only if still justified. Manual CLI input remains available; Core consumes the first valid response exactly once.
+
+If an action is stale or rejected, re-read authoritative state and reassess the outstanding remediation. Do not replay an old recommendation or apply it to a different Pause. Safely stop unnecessary work and close the exact Thread Observer when its Recovery Task ends, following the procedure above.
+
+Core emits no Pause-resolved wake. Reconcile outstanding Pause-related Recovery Tasks at the next decision or human wake, even if the human resolved a Pause manually. Do not poll Core for resolution. A human needing immediate intervention must contact the Supervisor.
 
 ### Worker intervention
 

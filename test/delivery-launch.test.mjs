@@ -472,6 +472,14 @@ test("Supervisor role coordinates related Recovery Tasks and rechecks Worker int
   );
   assert.match(
     recovery,
+    /Repeat the applicable Scoped Pauses and Worker intervention checks.*before authorizing repair or intervening/,
+  );
+  assert.match(
+    recovery,
+    /reassess the related Recovery Task against all remaining unresolved signals/,
+  );
+  assert.match(
+    recovery,
     /human.*skipping Issues, cancellation, abandonment or delivery scope changes/,
   );
   const worker = role.split("### Worker intervention\n")[1].split("\n### ")[0];

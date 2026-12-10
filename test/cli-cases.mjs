@@ -385,6 +385,7 @@ test("installed Skill prepares an independent Recovery Thread with its full role
   const role = await readFile(rolePath, "utf8");
   assert.ok(args.message.startsWith(role));
   assert.match(role, /Core MCP read-only/);
+  assert.match(role, /Core control operations belong to the Supervisor/);
   assert.match(
     role,
     /wait for explicit Supervisor authorization before making remediation changes/,
@@ -579,6 +580,7 @@ test("installed Skill validates Core configuration and effective endpoint before
     "utf8",
   );
   assert.ok(args.message.startsWith(role));
+  assert.match(role, /You own Core control operations among Agent roles/);
   assert.match(role, /stopOnSettle: false/);
   assert.match(role, /T3CODE_THREAD_ID/);
   assert.match(role, /exact Terminal for five seconds/);
@@ -616,6 +618,31 @@ test("installed Skill validates Core configuration and effective endpoint before
   assert.match(restart, /Do not launch a new Supervisor/);
   assert.match(restart, /same Supervisor Thread/);
   assert.match(restart, /observe the new Terminal for five seconds/);
+
+  const pauses = role.split("### Scoped Pauses\n")[1]?.split("\n### ")[0];
+  assert.ok(pauses, "Missing scoped Pause instructions");
+  assert.match(pauses, /getRunStatus\(runId\).*before authorizing remediation/);
+  assert.match(pauses, /exact unresolved `pauseId`, scope and allowed actions/);
+  assert.match(pauses, /any eligible Pause.*CLI FIFO order/);
+  assert.match(
+    pauses,
+    /before responding.*getRunStatus\(runId\).*again and repeat those checks/,
+  );
+  assert.match(
+    pauses,
+    /Call `respondToPause` with that Run ID, Pause ID and allowed action only if still justified/,
+  );
+  assert.match(pauses, /first valid response.*exactly once/);
+  assert.match(pauses, /stale or rejected.*re-read.*reassess/);
+  assert.match(
+    pauses,
+    /Do not replay an old recommendation or apply it to a different Pause/,
+  );
+  assert.match(pauses, /stop unnecessary work.*close.*Observer/);
+  assert.match(pauses, /no Pause-resolved wake/);
+  assert.match(pauses, /next decision or human wake/);
+  assert.match(pauses, /Do not poll Core for resolution/);
+  assert.match(pauses, /immediate intervention.*contact.*Supervisor/);
 
   const completion = role.split("### Run outcome\n")[1]?.split("\n### ")[0];
   assert.ok(completion, "Missing completion instructions");
@@ -3204,6 +3231,313 @@ test("installed Observer validates CLI identity and rejects a different configur
 
 test("installed Core observes Handoff across explicit Worker intervention and superseded blockers", () =>
   installedWorkerDelivery({ intervention: true }));
+async function scopedPauseResponses(concurrent) {
+  const { home, launch, cli } = await cliFixture();
+  const { checkout } = await gitFixture(home, launch);
+  const stateFile = join(launch, "fixture.json");
+  const gh = join(launch, "gh.mjs");
+  const log = join(launch, "run.log");
+  await writeFile(stateFile, "{}");
+  await writeFile(stateFile + "-43", "{}");
+  await copyFile(new URL("./fixtures/core-command.mjs", import.meta.url), gh);
+  const wakes = [];
+  const workers = new Map();
+  const server = await adapterProject(
+    launch,
+    async (name, args) => {
+      if (name === "t3_thread_launch") {
+        const threadId = args.title.match(/^issue-(42|43) implement$/)?.[1];
+        assert.ok(threadId);
+        assert.ok(!workers.has(threadId), "Core must retain the same Worker");
+        workers.set(threadId, {
+          worktree: args.workspaceStrategy.worktreePath,
+          sends: 0,
+          settled: false,
+          archived: false,
+        });
+        return {
+          threadId,
+          projectId: "project",
+          runId: null,
+          status: null,
+          modelSelection: { instanceId: "codex", model: "fixture" },
+        };
+      }
+      if (name === "t3_thread_send" && args.threadId === "launcher")
+        return recordSupervisorWake(args, wakes);
+      if (name === "t3_thread_read" && args.threadId === "launcher")
+        return workerSnapshot(null, { threadId: "launcher" });
+      const worker = workers.get(args.threadId);
+      assert.ok(worker, `Unexpected ${name} for ${args.threadId}`);
+      if (name === "t3_thread_read") {
+        const latestRunId = worker.sends ? `turn-${worker.sends}` : null;
+        const status = !worker.sends
+          ? "idle"
+          : worker.settled
+            ? "completed"
+            : "running";
+        return workerSnapshot(
+          worker.worktree,
+          {
+            threadId: args.threadId,
+            title: `issue-${args.threadId} implement`,
+            archived: worker.archived,
+            activeRunId: status === "running" ? latestRunId : null,
+            latestRunId,
+            status,
+            providerInstanceId: "codex",
+            model: "fixture",
+          },
+          Array.from({ length: worker.sends }, (_, index) => ({
+            runId: `turn-${index + 1}`,
+            ordinal: index + 1,
+            status: index === worker.sends - 1 ? status : "completed",
+          })).reverse(),
+        );
+      }
+      if (name === "t3_thread_send") {
+        worker.sends++;
+        assert.ok(worker.sends <= 2);
+        worker.settled = worker.sends === 1;
+        if (worker.sends === 1)
+          worker.handoff = JSON.parse(
+            args.message.match(/Handoff path: (.+)/)[1],
+          );
+        return {
+          threadId: args.threadId,
+          messageId: `message-${worker.sends}`,
+          runId: `turn-${worker.sends}`,
+          delivery: "started",
+          status: "running",
+        };
+      }
+      if (name === "t3_queue") return { items: [], nextCursor: null };
+      if (name === "t3_thread_organize") {
+        assert.equal(args.action, "archive");
+        assert.equal(worker.sends, 2);
+        assert.equal(worker.archived, false);
+        worker.archived = true;
+        return { sequence: 1 };
+      }
+      assert.fail(`Unexpected T3 operation ${name}`);
+    },
+    checkout,
+  );
+  const { client, transport, tool } = coreMcp(home, launch);
+  let child, run;
+  try {
+    assert.equal(
+      (await cli(["auth", "login", server.endpoint], { approve })).code,
+      0,
+    );
+    const config = await initProject(cli, launch, "demo", server.endpoint);
+    const agent = {
+      start: "t3 start --provider codex --model fixture",
+      resume: "t3 resume {sessionref}",
+    };
+    Object.assign(config, {
+      repository: "fixture/repo",
+      checkout,
+      issueLabel: "",
+      issueList: [42, 43],
+      maxBatchSize: 2,
+      operationRetry: 0,
+      agentRecoveryLimit: 0,
+      workflow: { review: false },
+      tracker: { reservationLabel: "fixture:reserved" },
+      agents: { implement: agent, ciRepair: agent, conflictRepair: agent },
+    });
+    await writeFile(join(launch, "demo", "config.yaml"), stringify(config));
+    await writeFile(
+      join(launch, "demo", "prompts", "implement.md"),
+      "Issue Runner fixture",
+    );
+    await client.connect(transport, { timeout: 10_000 });
+    run = cli(["run", "--project", "demo", "--issue"], {
+      log,
+      control: (process) => {
+        child = process;
+      },
+      timeout: 120_000,
+      env: {
+        T3CODE_THREAD_ID: "launcher",
+        NODE_OPTIONS: `--import=${new URL("./fixtures/core-command-preload.mjs", import.meta.url).href}`,
+        FIXTURE_GH_ENTRY: gh,
+        FIXTURE_STATE: stateFile,
+      },
+    });
+    void run.catch(() => {});
+    const deadline = Date.now() + 90_000;
+    // Poll only in the test harness to await asynchronous observable events.
+    const until = async (read) => {
+      while (Date.now() < deadline) {
+        const value = await read();
+        if (value) return value;
+        const early = await Promise.race([
+          run,
+          new Promise((resolve) => setTimeout(resolve, 100)),
+        ]);
+        assert.equal(early, undefined, early?.output);
+      }
+      assert.fail(readFileSync(log, "utf8"));
+    };
+    await until(
+      () => wakes.filter((wake) => wake.type === "pause").length === 2,
+    );
+    const runId = wakes[0].runId;
+    const status = async () => {
+      const result = await tool("getRunStatus", { runId });
+      assert.notEqual(result.isError, true);
+      assert.equal(result.structuredContent.run.runId, runId);
+      return result.structuredContent;
+    };
+    const opened = await status();
+    const [active, queued] = opened.pauses;
+    assert.equal(opened.pauses.length, 2);
+    assert.equal(active.state, "active");
+    assert.equal(queued.state, "queued");
+    assert.notEqual(active.pauseId, queued.pauseId);
+    assert.deepEqual(
+      opened.pauses.map((pause) => pause.scope.issue.issueNumber).sort(),
+      [42, 43],
+    );
+    assert.deepEqual(
+      wakes.map((wake) => wake.pause.pauseId).sort(),
+      opened.pauses.map((pause) => pause.pauseId).sort(),
+    );
+    for (const pause of opened.pauses) {
+      assert.equal(pause.scope.kind, "issue");
+      assert.equal(pause.operation, "agent_recovery", JSON.stringify(pause));
+      assert.ok(pause.allowedActions.includes("retry"));
+      assert.ok(pause.allowedActions.includes("skip"));
+      const worker = workers.get(String(pause.scope.issue.issueNumber));
+      assert.equal(worker.sends, 1);
+      assert.equal(
+        pause.scope.issue.nativeSessionReference,
+        String(pause.scope.issue.issueNumber),
+      );
+      assert.equal(
+        await realpath(pause.scope.issue.worktree),
+        await realpath(worker.worktree),
+      );
+      assert.deepEqual(
+        wakes.find((wake) => wake.pause.pauseId === pause.pauseId),
+        { type: "pause", runId, pause },
+      );
+    }
+    const activeWorker = workers.get(String(active.scope.issue.issueNumber));
+    const queuedWorker = workers.get(String(queued.scope.issue.issueNumber));
+    // The second decision uses a fresh exact status, not the CLI's active prompt.
+    const beforeReply = await status();
+    assert.deepEqual(beforeReply.pauses, opened.pauses);
+    const respond = (pause, action) =>
+      tool("respondToPause", { runId, pauseId: pause.pauseId, action });
+    const invalid = await respond(queued, "continue");
+    assert.equal(invalid.structuredContent.code, "ACTION_NOT_ALLOWED");
+    assert.deepEqual((await status()).pauses, opened.pauses);
+    assert.notEqual((await respond(queued, "retry")).isError, true);
+    await until(() => queuedWorker.sends === 2);
+    assert.deepEqual((await status()).pauses, [active]);
+    assert.equal(activeWorker.sends, 1);
+    assert.equal(wakes.length, 2, "Core emits no Pause-resolved wake");
+
+    // Hold the other Worker open so a second response cannot be mistaken
+    // for a Run-completed rejection. In the controlled interleaving the
+    // human wins between the Supervisor's decision read and write.
+    assert.deepEqual((await status()).pauses, [active]);
+    await until(() => readFileSync(log, "utf8").includes("> "));
+    const human = () => child.stdin.write("s\n");
+    let response;
+    if (concurrent) {
+      const pending = respond(active, "retry");
+      human();
+      response = await pending;
+    } else {
+      human();
+      await until(async () => (await status()).pauses.length === 0);
+      response = await respond(active, "retry");
+      assert.equal(response.isError, true);
+    }
+    const supervisorWon = !response.isError;
+    if (!supervisorWon) {
+      assert.equal(response.structuredContent.code, "PAUSE_NOT_FOUND");
+    } else {
+      await until(() => activeWorker.sends === 2);
+    }
+    const reconciled = await status();
+    assert.deepEqual(reconciled.pauses, []);
+    assert.equal(activeWorker.sends, supervisorWon ? 2 : 1);
+    assert.equal(queuedWorker.sends, 2);
+    assert.equal(wakes.length, 2, "Resolution emits no Pause-resolved wake");
+    assert.equal(
+      (await respond(active, "retry")).structuredContent.code,
+      "PAUSE_NOT_FOUND",
+    );
+
+    // Finish Handoffs only for Issues that actually resumed.
+    for (const pause of supervisorWon ? [active, queued] : [queued]) {
+      const worker = workers.get(String(pause.scope.issue.issueNumber));
+      await writeFile(
+        worker.handoff + ".tmp",
+        JSON.stringify({
+          outcome: "no_change",
+          summary: "Fixture already satisfied.",
+          commits: [],
+          findings_file: null,
+          pr_title: "Fixture",
+          pr_body: `Closes #${pause.scope.issue.issueNumber}`,
+        }),
+      );
+      await rename(worker.handoff + ".tmp", worker.handoff);
+      worker.settled = true;
+    }
+    await until(() => wakes.some((wake) => wake.event === "run_completed"));
+    const final = await status();
+    assert.equal(final.state, "completed");
+    assert.equal(final.outcome, supervisorWon ? "succeeded" : "incomplete");
+    assert.deepEqual(final.pauses, []);
+    assert.deepEqual(
+      final.issues
+        .map(({ issue, outcome }) => [issue.issueNumber, outcome])
+        .sort(),
+      [
+        [
+          active.scope.issue.issueNumber,
+          supervisorWon ? "no_change" : "incomplete",
+        ],
+        [queued.scope.issue.issueNumber, "no_change"],
+      ].sort(),
+    );
+    assert.equal(activeWorker.archived, supervisorWon);
+    assert.equal(queuedWorker.archived, true);
+    assert.equal(wakes.length, 3);
+    assert.equal(
+      JSON.parse(await readFile(stateFile, "utf8")).closed === true,
+      supervisorWon || queued.scope.issue.issueNumber === 42,
+    );
+    assert.equal(
+      JSON.parse(await readFile(stateFile + "-43", "utf8")).closed === true,
+      supervisorWon || queued.scope.issue.issueNumber === 43,
+    );
+    assert.notEqual((await tool("endRun", { runId })).isError, true);
+    assert.equal((await run).code, supervisorWon ? 0 : 1);
+    assert.equal(
+      (await tool("getRunStatus", { runId })).structuredContent.code,
+      "RUN_NOT_FOUND",
+    );
+  } finally {
+    child?.kill();
+    await run?.catch(() => {});
+    await client.close();
+    await server.close();
+  }
+}
+
+test("installed Core reconciles scoped Pauses across CLI and out-of-order MCP responses", () =>
+  scopedPauseResponses(false));
+test("installed Core consumes only the first valid response during concurrent CLI and MCP contention", () =>
+  scopedPauseResponses(true));
+
 test("installed Core pauses on mismatched Worker Worktree without repeating launch", () =>
   installedWorkerDelivery({ failure: "launch" }));
 test("installed Core pauses on malformed delivery receipt and retains its Worker", () =>
