@@ -262,6 +262,7 @@ test("Worker wakes identify native questions before submission and relevant mark
       pause: {
         ...related.pause,
         pauseId: "independent-pause",
+        state: "queued",
         scope: {
           kind: "issue",
           issue: {

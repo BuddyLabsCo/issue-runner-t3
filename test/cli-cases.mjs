@@ -2081,9 +2081,14 @@ async function installedWorkerDelivery({
   const expectedSends = resume ? 3 : recovery || intervention ? 2 : 1;
   const messageKeys = new Set();
   const interventionMessages = [];
-  const recordInterventionMessage = (messageId, runId, text) => {
+  const recordInterventionMessage = (
+    messageId,
+    runId,
+    text,
+    type = "user_message",
+  ) => {
     interventionMessages.push({
-      type: "user_message",
+      type,
       sourceThreadId: "worker",
       visibility: "local",
       position: interventionMessages.length + 1,
@@ -2092,6 +2097,16 @@ async function installedWorkerDelivery({
       text,
     });
   };
+  const recordInterventionReply = (
+    runId,
+    text = "[action required] Need a decision",
+  ) =>
+    recordInterventionMessage(
+      `reply-${runId}`,
+      runId,
+      text,
+      "assistant_message",
+    );
   const server = await adapterProject(
     launch,
     async (name, args) => {
@@ -2137,23 +2152,7 @@ async function installedWorkerDelivery({
               archived: archives > 0,
             },
             runs,
-            [
-              ...interventionMessages,
-              ...(question
-                ? []
-                : [
-                    {
-                      type: "assistant_message",
-                      sourceThreadId: "worker",
-                      visibility: "local",
-                      runId,
-                      position: interventionMessages.length + 1,
-                      text: human
-                        ? "Is this sufficient?"
-                        : "[action required] Need a decision",
-                    },
-                  ]),
-            ],
+            [...interventionMessages],
           );
         }
         if (resume && args.threadId === "worker" && sends > 0) {
@@ -2286,6 +2285,7 @@ async function installedWorkerDelivery({
           assert.equal(args.threadId, "worker");
           interventionPhase = "human";
           recordInterventionMessage("human-message", "human-run", args.message);
+          recordInterventionReply("human-run", "Is this sufficient?");
           return {
             threadId: "worker",
             runId: "human-run",
@@ -2307,6 +2307,7 @@ async function installedWorkerDelivery({
             "supervisor-run",
             args.message,
           );
+          recordInterventionReply("supervisor-run");
           return {
             threadId: "worker",
             runId: "supervisor-run",
@@ -2385,6 +2386,7 @@ async function installedWorkerDelivery({
         }
         if (intervention) {
           interventionPhase = "second-marker";
+          recordInterventionReply(receipt.runId);
           assert.equal(handoff, initialHandoff);
           return receipt;
         }
@@ -2420,6 +2422,7 @@ async function installedWorkerDelivery({
         assert.equal(args.action, "respond");
         assert.deepEqual(args.answers, { choice: "yes" });
         interventionPhase = "marker";
+        recordInterventionReply("native-run-1");
         return { sequence: 1 };
       }
       if (name === "t3_queue")
@@ -2551,6 +2554,31 @@ async function installedWorkerDelivery({
       JSON.parse(
         (await native.callTool({ name, arguments: args })).content[0].text,
       );
+    function assertMarkerHistory(snapshot, wake, submissionRunId) {
+      assert.equal(snapshot.thread.latestRunId, wake.nativeRunId);
+      const marker = snapshot.items.find(
+        (item) =>
+          item.type === "assistant_message" &&
+          item.runId === wake.nativeRunId &&
+          item.sourceThreadId === wake.threadId &&
+          item.visibility === "local",
+      );
+      assert.match(marker?.text, /^\[action required\]/);
+      assert.equal(wake.core.submission.messageId, messageKey);
+      assert.equal(wake.core.submission.nativeRunId, submissionRunId);
+      assert.ok(
+        snapshot.items.some(
+          (item) =>
+            item.type === "user_message" &&
+            item.sourceThreadId === wake.threadId &&
+            item.visibility === "local" &&
+            item.messageId === wake.core.submission.nativeMessageId &&
+            item.runId === wake.core.submission.nativeRunId,
+        ),
+        "Acknowledged Core submission must be readable in native history",
+      );
+      return marker;
+    }
     // Script the documented pre-write rechecks using only the wake and public tools.
     async function consumeWake(wake, boundRunId) {
       const { threadId, core } = wake;
@@ -2744,14 +2772,14 @@ async function installedWorkerDelivery({
             marker.core.submission.assignmentId,
             status.structuredContent.issues[0].issue.assignmentId,
           );
-          assert.equal(
-            (
-              await nativeTool("t3_thread_read", {
-                threadId: marker.threadId,
-                view: "messages",
-              })
-            ).thread.latestRunId,
-            marker.nativeRunId,
+          const beforeHuman = await nativeTool("t3_thread_read", {
+            threadId: marker.threadId,
+            view: "messages",
+          });
+          const oldMarker = assertMarkerHistory(
+            beforeHuman,
+            marker,
+            "native-run-1",
           );
           // A human continuation supersedes the old marker before the Supervisor acts.
           const humanReceipt = await nativeTool("t3_thread_send", {
@@ -2767,6 +2795,12 @@ async function installedWorkerDelivery({
             view: "messages",
           });
           assert.equal(afterHuman.thread.latestRunId, humanReceipt.runId);
+          assert.deepEqual(
+            afterHuman.items.find(
+              (item) => item.position === oldMarker.position,
+            ),
+            oldMarker,
+          );
           assert.ok(
             afterHuman.items.some(
               (item) =>
@@ -2785,12 +2819,27 @@ async function installedWorkerDelivery({
           assert.equal(status.structuredContent.state, "running");
           const marker = workerWakes()[2];
           assert.equal(marker.nativeRunId, "native-run-2");
+          const beforeSupervisor = await nativeTool("t3_thread_read", {
+            threadId: marker.threadId,
+            view: "messages",
+          });
+          const oldMarker = assertMarkerHistory(
+            beforeSupervisor,
+            marker,
+            "native-run-2",
+          );
           assert.equal(await consumeWake(marker), "continued");
           const afterSupervisor = await nativeTool("t3_thread_read", {
             threadId: marker.threadId,
             view: "messages",
           });
           assert.equal(afterSupervisor.thread.latestRunId, "supervisor-run");
+          assert.deepEqual(
+            afterSupervisor.items.find(
+              (item) => item.position === oldMarker.position,
+            ),
+            oldMarker,
+          );
           assert.ok(
             afterSupervisor.items.some(
               (item) =>
@@ -2808,7 +2857,16 @@ async function installedWorkerDelivery({
         ) {
           assert.equal(sends, 2);
           assert.equal(status.structuredContent.state, "running");
-          assert.equal(workerWakes()[3].nativeRunId, "supervisor-run");
+          const marker = workerWakes()[3];
+          assert.equal(marker.nativeRunId, "supervisor-run");
+          assertMarkerHistory(
+            await nativeTool("t3_thread_read", {
+              threadId: marker.threadId,
+              view: "messages",
+            }),
+            marker,
+            "native-run-2",
+          );
           // The Handoff is observed even while the final reply suppresses readiness.
           await writeFile(
             initialHandoff + ".tmp",
