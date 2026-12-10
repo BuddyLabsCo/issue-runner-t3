@@ -624,9 +624,20 @@ test("installed Skill validates Core configuration and effective endpoint before
   assert.match(pauses, /getRunStatus\(runId\).*before authorizing remediation/);
   assert.match(pauses, /exact unresolved `pauseId`, scope and allowed actions/);
   assert.match(pauses, /any eligible Pause.*CLI FIFO order/);
-  assert.match(pauses, /before responding.*getRunStatus\(runId\)/);
+  assert.match(
+    pauses,
+    /before responding.*getRunStatus\(runId\).*again and repeat those checks/,
+  );
+  assert.match(
+    pauses,
+    /Call `respondToPause` with that Run ID, Pause ID and allowed action only if still justified/,
+  );
   assert.match(pauses, /first valid response.*exactly once/);
   assert.match(pauses, /stale or rejected.*re-read.*reassess/);
+  assert.match(
+    pauses,
+    /Do not replay an old recommendation or apply it to a different Pause/,
+  );
   assert.match(pauses, /stop unnecessary work.*close.*Observer/);
   assert.match(pauses, /no Pause-resolved wake/);
   assert.match(pauses, /next decision or human wake/);
@@ -3164,7 +3175,7 @@ async function scopedPauseResponses(concurrent) {
             runId: `turn-${index + 1}`,
             ordinal: index + 1,
             status: index === worker.sends - 1 ? status : "completed",
-          })),
+          })).reverse(),
         );
       }
       if (name === "t3_thread_send") {
