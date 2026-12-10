@@ -17,6 +17,8 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages |
 | `t3_thread_interrupt` | `threadId`, exact prior `runId` | Request ordinary interruption during explicit resume |
 | `t3_queue` | `threadId`, `action: "list"`, `limit: 1` | Check for queued turns |
+| `t3_pending_request` | `threadId`, `action: "list"` | List exact pending native user question IDs |
+| `t3_pending_request` | `threadId`, `action: "read"` or `"respond"`, `requestId`, `answers` for respond | Re-read or answer an exact still-pending question |
 | `t3_thread_organize` | `threadId`, `action: "unarchive"` or `"archive"` | Reopen or archive threads |
 | `t3_thread_update` | `threadId`, `action: "rename"`, `title` | Rename threads |
 
@@ -137,6 +139,8 @@ Core subscribes before submitting an Assignment. The Adapter polls the Thread an
 Before emitting `input_ready`, the Adapter checks the queue and re-reads the Thread in the messages view. It follows decreasing `beforePosition` cursors until it establishes the relevant Turn's final reply, prompt or history boundary. Each page must still confirm the same settled Turn.
 
 Initial idle state, unacknowledged submissions, pending work and a final reply starting with `[action required]` suppress readiness. A failed or interrupted relevant Turn can still be ready. Core alone checks Handoff evidence and applies recovery and correction limits.
+
+Pending request counts trigger a native question list lookup, not an assumption that the Worker needs an answer. Only listed user question IDs and confirmed action-required replies wake the Supervisor. The Adapter deduplicates each question or Turn within the Session and continues polling independently of notification delivery. Native question lists do not identify the associated Turn; the notification leaves that association unknown. The Supervisor rechecks current native state before answering or queueing a continuation. Separate reads and sends cannot atomically prevent a concurrent human Turn.
 
 The Adapter emits `session_closed` for confirmed disappearance or unexpected archival, not for query or authorization failures. Polling reconciles temporary failures; revocation, unsubscribe and disposal stop observation without archiving retained Threads. Separate state and queue reads cannot guarantee an atomic readiness lock against concurrent human input.
 

@@ -35,6 +35,7 @@ export async function substitute(
     stallInitialized: false,
     stalled: 0,
     finishedToolResponses: [],
+    abortedToolRequests: [],
     structuredContent: false,
     authorizations: new Set([`Bearer ${token}`]),
   };
@@ -128,6 +129,13 @@ export async function substitute(
       if (rpc.params.name !== "t3_project_list") {
         if (rpc.params.name === "t3_thread_send")
           assert.equal(rpc.params.arguments.mode, "queue");
+        res.once("close", () => {
+          if (!res.writableFinished)
+            state.abortedToolRequests.push({
+              name: rpc.params.name,
+              args: rpc.params.arguments,
+            });
+        });
         const payload = await taskTool(
           rpc.params.name,
           rpc.params.arguments,

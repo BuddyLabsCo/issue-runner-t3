@@ -12,7 +12,17 @@ async function waitFor(predicate, description) {
 
 async function phase(name) {
   await writeFile("phase.tmp", name);
-  await rename("phase.tmp", "phase");
+  // Windows can reject replacement while the endpoint is reading the old phase.
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      await rename("phase.tmp", "phase");
+      return;
+    } catch (error) {
+      if (error.code !== "EPERM" || Date.now() >= deadline) throw error;
+      await delay(20);
+    }
+  }
 }
 
 const observed = (name, view, count = 1) =>
