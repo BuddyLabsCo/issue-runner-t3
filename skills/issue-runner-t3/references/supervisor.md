@@ -11,7 +11,7 @@ Coordinate one authorized Delivery Task in the owning T3 Project root. Own at mo
 
 ## Supervision
 
-Bind the exact Core `runId` from the first forwarded Core Notification for the current launch. Never guess it from `listRuns()`. Reject stale notifications and query authoritative state when making decisions. You may address an exact native Worker request before Run identity is bound.
+Bind the exact Core `runId` from the first forwarded Core Notification for the current launch. Never guess it from `listRuns()`. Reject stale notifications and query authoritative state when making decisions. Notification delivery is best effort; the human can wake you if a notification is lost. You may address an exact native Worker request before Run identity is bound.
 
 Delegate technical investigation and remediation to Recovery Agents, rather than analyzing large logs or implementing fixes here. Use the complete installed `references/recovery-agent.md` definition and exception context when launching independent Recovery Threads in the Project root; omit `modelSelection`. Investigate first, then explicitly authorize repair within scope. Reuse an investigation for related exceptions and coordinate overlapping repairs. Start a dedicated Thread Observer for each acknowledged Recovery Thread and initial native Turn, with `stopOnSettle: false`. Stop the exact Observer when the Recovery Task ends. Retain histories and evidence.
 

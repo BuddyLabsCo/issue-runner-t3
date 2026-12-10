@@ -1768,6 +1768,25 @@ async function assertWorktreeStrategy(strategy, worktree) {
   );
 }
 
+function recordSupervisorWake(args, wakes) {
+  assert.equal(args.mode, "queue");
+  assert.match(
+    args.message,
+    /Resume as Supervisor\. Review your role instructions if needed\./,
+  );
+  const notification = JSON.parse(
+    args.message.match(/```json\n([\s\S]+?)\n```/)[1],
+  );
+  wakes.push(notification);
+  return {
+    threadId: "launcher",
+    messageId: "wake-message",
+    runId: "wake-run",
+    delivery: "queued",
+    status: "queued",
+  };
+}
+
 async function installedWorkerDelivery({
   failure,
   sendReceiptOverride,
@@ -1776,6 +1795,7 @@ async function installedWorkerDelivery({
 } = {}) {
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
+  const wakes = [];
   const stateFile = join(launch, "fixture.json");
   const gh = join(launch, "gh.mjs");
   const log = join(launch, "run.log");
@@ -1900,6 +1920,8 @@ async function installedWorkerDelivery({
         };
       }
       if (name === "t3_thread_send") {
+        if (args.threadId === "launcher")
+          return recordSupervisorWake(args, wakes);
         sends++;
         assert.ok(sends <= (failure ? 1 : expectedSends));
         if (resume && sends === 3) assert.equal(resumePhase, "settled");
@@ -2107,6 +2129,7 @@ async function installedWorkerDelivery({
       }
       const status = await tool("getRunStatus", { runId: live.run.runId });
       assert.notEqual(status.isError, true);
+      if (!wakes.length) continue;
       if (status.structuredContent.state === "completed") {
         completed = status.structuredContent;
         break;
@@ -2126,6 +2149,9 @@ async function installedWorkerDelivery({
       assert.equal(paused.pauses.length, 1);
       const pause = paused.pauses[0];
       assert.equal(pause.state, "active");
+      assert.deepEqual(wakes, [
+        { type: "pause", runId: paused.run.runId, pause },
+      ]);
       assert.equal(pause.scope.kind, "issue");
       assert.equal(pause.scope.issue.issueNumber, 42);
       assert.equal(launches, 1);
@@ -2167,6 +2193,14 @@ async function installedWorkerDelivery({
     }
     assert.ok(completed, readFileSync(log, "utf8"));
     assert.equal(completed.outcome, "succeeded");
+    assert.deepEqual(wakes, [
+      {
+        type: "process",
+        runId: completed.run.runId,
+        event: "run_completed",
+        message: "Run completed",
+      },
+    ]);
     assert.equal(completed.issues[0].outcome, "no_change");
     assert.equal(
       (await tool("endRun", { runId: completed.run.runId })).isError,
@@ -2174,6 +2208,10 @@ async function installedWorkerDelivery({
     );
     const result = await run;
     assert.equal(result.code, 0, result.output);
+    assert.match(
+      result.output,
+      /Core batch completed: .*"event":"batch_completed"/,
+    );
     assert.deepEqual([launches, sends, archives], [1, expectedSends, 1]);
     if (resume) {
       assert.equal(interrupts, 1);
