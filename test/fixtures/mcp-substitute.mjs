@@ -3,9 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 
 export const unauthorized = Symbol("unauthorized");
+export const stall = Symbol("stall");
 function replyToTool(res, rpc, payload, state, json) {
   if (payload === unauthorized) return json({ error: "invalid_token" }, 401);
   if (payload === undefined) return res.destroy();
+  if (payload === stall) return;
+  if (typeof payload === "number")
+    return json({ error: "HTTP failure" }, payload);
   res.once("finish", () =>
     state.finishedToolResponses.push({ name: rpc.params.name, payload }),
   );
