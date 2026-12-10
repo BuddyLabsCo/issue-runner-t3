@@ -269,6 +269,12 @@ test("installed Skill validates Core configuration and effective endpoint before
     server.endpoint,
   );
   const skill = join(packageRoot, "skills", "issue-runner-t3");
+  const alias = join(launch, "package-alias");
+  await symlink(
+    packageRoot,
+    alias,
+    process.platform === "win32" ? "junction" : "dir",
+  );
   const request = {
     project: { id: "project", workspaceRoot: checkout },
     thread: {
@@ -283,7 +289,13 @@ test("installed Skill validates Core configuration and effective endpoint before
   };
   const prepare = (input) =>
     cli([], {
-      entry: join(skill, "scripts", "prepare-delivery.mjs"),
+      entry: join(
+        alias,
+        "skills",
+        "issue-runner-t3",
+        "scripts",
+        "prepare-delivery.mjs",
+      ),
       control: (child) => child.stdin.end(JSON.stringify(input)),
     });
   const result = await prepare(request);
@@ -301,8 +313,11 @@ test("installed Skill validates Core configuration and effective endpoint before
   assert.match(role, /exact Terminal for five seconds/);
   assert.match(role, /end the Native Turn and wait for events/);
   assert.ok(args.message.includes(configuration));
+  const context = deliveryContext(args.message);
+  assert.equal(context.checkout, await realpath(checkout));
+  assert.equal(context.launchDirectory, await realpath(launch));
   assert.equal(
-    deliveryContext(args.message).command,
+    context.command,
     "issue-runner-t3 run --project=demo --document",
   );
   assert.equal(await readFile(configPath, "utf8"), configuration);

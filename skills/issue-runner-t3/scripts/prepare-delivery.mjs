@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMap, parseDocument } from "yaml";
 import { callMcp } from "../../../dist/authorization.js";
@@ -102,15 +102,19 @@ function projectIdentity(project, thread) {
     );
   if (!isAbsolute(project.workspaceRoot))
     throw new Error("Project root must be absolute.");
-  const checkout = realpathSync(project.workspaceRoot);
-  if (realpathSync(git(checkout, "rev-parse", "--show-toplevel")) !== checkout)
+  // Native realpath also resolves Windows short (8.3) path names.
+  const checkout = realpathSync.native(project.workspaceRoot);
+  if (
+    realpathSync.native(git(checkout, "rev-parse", "--show-toplevel")) !==
+    checkout
+  )
     throw new Error("Project root is not the checkout root.");
   if (thread.worktreePath) {
-    const worktree = realpathSync(thread.worktreePath);
+    const worktree = realpathSync.native(thread.worktreePath);
     if (
-      realpathSync(git(worktree, "rev-parse", "--show-toplevel")) !==
+      realpathSync.native(git(worktree, "rev-parse", "--show-toplevel")) !==
         worktree ||
-      realpathSync(
+      realpathSync.native(
         git(
           worktree,
           "rev-parse",
@@ -118,7 +122,7 @@ function projectIdentity(project, thread) {
           "--git-common-dir",
         ),
       ) !==
-        realpathSync(
+        realpathSync.native(
           git(
             checkout,
             "rev-parse",
@@ -165,7 +169,7 @@ function configDocument(source, checkout, repository) {
     config.repository.toLowerCase() !== repository.toLowerCase() ||
     typeof config.checkout !== "string" ||
     !isAbsolute(config.checkout) ||
-    realpathSync(config.checkout) !== checkout
+    realpathSync.native(config.checkout) !== checkout
   )
     throw new Error(
       "Project config.yaml does not match the owning repository and checkout.",
@@ -310,7 +314,7 @@ export async function prepareDelivery(
   const selected = select(selection);
   if (!isAbsolute(launchDirectory))
     throw new Error("Launch Directory must be absolute.");
-  const directory = realpathSync(launchDirectory);
+  const directory = realpathSync.native(launchDirectory);
   const projectDirectory = join(directory, projectKey);
   const configPath = join(projectDirectory, "config.yaml");
   const original = readFileSync(configPath, "utf8");
@@ -424,10 +428,7 @@ export async function prepareDelivery(
   };
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (import.meta.main) {
   try {
     const request = JSON.parse(readFileSync(process.argv[2] ?? 0, "utf8"));
     console.log(JSON.stringify(await prepareDelivery(request), null, 2));
