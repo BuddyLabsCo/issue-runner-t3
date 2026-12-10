@@ -12,6 +12,7 @@ import {
   chmod,
   mkdtemp,
   mkdir,
+  lstat,
   readFile,
   readdir,
   realpath,
@@ -338,8 +339,6 @@ test("installed Runner replaces the complete version-matched Skill bundle only a
     "utf8",
   );
   assert.equal(parse(handoff.split("---")[1]).name, "issue-runner-handoff");
-  assert.match(handoff, /pr_title/);
-  assert.match(handoff, /pr_body/);
   const bundle = join(packageRoot, "skills", "issue-runner-t3");
   const skillDirectory = join(home, "skills", "issue-runner-t3");
   await mkdir(skillDirectory, { recursive: true });
@@ -2178,6 +2177,33 @@ function recordSupervisorWake(args, wakes) {
   };
 }
 
+async function documentedNoChangeHandoff() {
+  const handoffSkill = await readFile(
+    join(
+      packageRoot,
+      "node_modules",
+      "issue-runner-core",
+      "skills",
+      "issue-runner-handoff",
+      "SKILL.md",
+    ),
+    "utf8",
+  );
+  const documented = JSON.parse(
+    handoffSkill.match(/```json\r?\n([\s\S]+?)\r?\n```/)[1],
+  );
+  assert.equal(documented.outcome, "committed");
+  assert.ok(Array.isArray(documented.commits) && documented.commits.length > 0);
+  for (const commit of documented.commits) {
+    assert.deepEqual(Object.keys(commit).sort(), ["message", "sha"]);
+    assert.match(commit.sha, /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+    assert.ok(typeof commit.message === "string" && commit.message.trim());
+  }
+  // This fixture makes no commits. Keep every other documented field intact
+  // so the real installed Core validates the Skill's schema and metadata.
+  return { ...documented, outcome: "no_change", commits: [] };
+}
+
 async function installedWorkerDelivery({
   failure,
   sendReceiptOverride,
@@ -2187,6 +2213,7 @@ async function installedWorkerDelivery({
   intervention = false,
   skip = false,
 } = {}) {
+  const fixtureHandoff = await documentedNoChangeHandoff();
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
   const wakes = [];
@@ -2529,17 +2556,7 @@ async function installedWorkerDelivery({
           assert.equal(handoff, initialHandoff);
           return receipt;
         }
-        await writeFile(
-          `${handoff}.tmp`,
-          JSON.stringify({
-            outcome: "no_change",
-            summary: "Fixture already satisfied.",
-            commits: [],
-            findings_file: null,
-            pr_title: "Fixture",
-            pr_body: "Closes #42",
-          }),
-        );
+        await writeFile(`${handoff}.tmp`, JSON.stringify(fixtureHandoff));
         await rename(`${handoff}.tmp`, handoff);
         return receipt;
       }
@@ -3023,14 +3040,7 @@ async function installedWorkerDelivery({
           // The Handoff is observed even while the final reply suppresses readiness.
           await writeFile(
             initialHandoff + ".tmp",
-            JSON.stringify({
-              outcome: "no_change",
-              summary: "Fixture already satisfied.",
-              commits: [],
-              findings_file: null,
-              pr_title: "Fixture",
-              pr_body: "Closes #42",
-            }),
+            JSON.stringify(fixtureHandoff),
           );
           await rename(initialHandoff + ".tmp", initialHandoff);
           handoffWritten = true;
@@ -3227,7 +3237,7 @@ async function installedWorkerDelivery({
   }
 }
 
-test("installed Core MCP discovers a Run and exits it after verified Handoff; independent packed Observers continue", () =>
+test("installed Core MCP discovers a Run and exits it after verifying the documented Handoff; independent packed Observers continue", () =>
   installedWorkerDelivery({ observerLifecycle: true }));
 test("installed Observer validates CLI identity and rejects a different configured Project on the same endpoint", async () => {
   const { cli, launch } = await cliFixture();
@@ -3936,6 +3946,61 @@ test("installed Skill cleans only the approved owning Project state and preserve
       ...request,
       ...input,
     });
+  const originalConfig = await readFile(configPath, "utf8");
+  const assertIntact = async ({
+    config = originalConfig,
+    configName = "config.yaml",
+    promptsName = "prompts",
+    newState = false,
+  } = {}) => {
+    const inventory = [
+      ".checkpoint",
+      "linked-checkout",
+      "state",
+      configName,
+      promptsName,
+    ];
+    if (newState) inventory.push("new-state");
+    assert.deepEqual(
+      (await readdir(projectDirectory)).sort(),
+      inventory.sort(),
+    );
+    assert.deepEqual(await readdir(state), ["run.json"]);
+    assert.equal(await readFile(join(state, "run.json"), "utf8"), "state");
+    assert.equal(await readFile(hidden, "utf8"), "checkpoint");
+    assert.ok(
+      (await lstat(join(projectDirectory, "linked-checkout"))).isSymbolicLink(),
+    );
+    assert.equal(
+      await realpath(join(projectDirectory, "linked-checkout")),
+      await realpath(checkout),
+    );
+    assert.equal(await readFile(outside, "utf8"), "outside");
+    assert.equal(
+      await readFile(join(projectDirectory, configName), "utf8"),
+      config,
+    );
+    const prompts = { ...draft.prompts, extra: "extra prompt" };
+    assert.deepEqual(
+      (await readdir(join(projectDirectory, promptsName))).sort(),
+      Object.keys(prompts)
+        .map((role) => role + ".md")
+        .sort(),
+    );
+    for (const [role, text] of Object.entries(prompts))
+      assert.equal(
+        await readFile(
+          join(projectDirectory, promptsName, role + ".md"),
+          "utf8",
+        ),
+        text,
+      );
+    if (newState)
+      assert.equal(
+        await readFile(join(projectDirectory, "new-state"), "utf8"),
+        "appeared since approval",
+      );
+  };
   const inspected = await cleanup({});
   assert.equal(inspected.code, 0, inspected.output);
   const plan = JSON.parse(inspected.output);
@@ -3944,25 +4009,45 @@ test("installed Skill cleans only the approved owning Project state and preserve
     projectDirectory,
     entries: [".checkpoint", "linked-checkout", "state"],
   });
-  assert.equal(await readFile(hidden, "utf8"), "checkpoint");
-  const unconfirmed = await cleanup({ approvedPlan: plan });
-  assert.notEqual(unconfirmed.code, 0);
-  const originalConfig = await readFile(configPath, "utf8");
-  await writeFile(
-    configPath,
-    stringify({ ...parse(originalConfig), repository: "other/demo" }),
-  );
+  await assertIntact();
+  for (const input of [{ approvedPlan: plan }, { runnerStopped: true }]) {
+    const refused = await cleanup(input);
+    assert.notEqual(refused.code, 0, refused.output);
+    await assertIntact();
+  }
+  const wrongConfig = stringify({
+    ...parse(originalConfig),
+    repository: "other/demo",
+  });
+  await writeFile(configPath, wrongConfig);
   const wrongOwner = await cleanup({ approvedPlan: plan, runnerStopped: true });
-  assert.notEqual(wrongOwner.code, 0);
-  assert.equal(await readFile(hidden, "utf8"), "checkpoint");
+  assert.notEqual(wrongOwner.code, 0, wrongOwner.output);
+  await assertIntact({ config: wrongConfig });
   await writeFile(configPath, originalConfig);
+  // Use an intermediate name so the on-disk spelling changes even on Windows.
+  for (const [from, to, spelling] of [
+    ["config.yaml", "Config.yaml", { configName: "Config.yaml" }],
+    ["prompts", "Prompts", { promptsName: "Prompts" }],
+  ]) {
+    const temporary = join(projectDirectory, "rename-temp");
+    await rename(join(projectDirectory, from), temporary);
+    await rename(temporary, join(projectDirectory, to));
+    for (const input of [{}, { approvedPlan: plan, runnerStopped: true }]) {
+      const refused = await cleanup(input);
+      assert.notEqual(refused.code, 0, refused.output);
+      assert.match(refused.output, /exact casing/);
+      await assertIntact(spelling);
+    }
+    await rename(join(projectDirectory, to), temporary);
+    await rename(temporary, join(projectDirectory, from));
+  }
   await writeFile(
     join(projectDirectory, "new-state"),
     "appeared since approval",
   );
   const stale = await cleanup({ approvedPlan: plan, runnerStopped: true });
-  assert.notEqual(stale.code, 0);
-  assert.equal(await readFile(hidden, "utf8"), "checkpoint");
+  assert.notEqual(stale.code, 0, stale.output);
+  await assertIntact({ newState: true });
   const updatedPlan = JSON.parse((await cleanup({})).output);
   const cleaned = await cleanup({
     approvedPlan: updatedPlan,

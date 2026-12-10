@@ -15,8 +15,22 @@ function cleanup({
     throw new Error("Launch Directory must be absolute.");
   const projectDirectory = join(launchDirectory, projectKey);
   const configPath = join(projectDirectory, "config.yaml");
+  const preserved = ["config.yaml", "prompts"];
+  if (!lstatSync(projectDirectory).isDirectory())
+    throw new Error(
+      "Expected an owning Project directory, not a symbolic link.",
+    );
+  const entries = () => {
+    const names = readdirSync(projectDirectory);
+    // Filesystem lookup may accept a different case than readdir reports.
+    if (!preserved.every((name) => names.includes(name)))
+      throw new Error(
+        "Project config.yaml and prompts must use exact casing before cleanup.",
+      );
+    return names.filter((name) => !preserved.includes(name)).sort();
+  };
+  const plan = { status: "plan", projectDirectory, entries: entries() };
   if (
-    !lstatSync(projectDirectory).isDirectory() ||
     !lstatSync(configPath).isFile() ||
     !lstatSync(join(projectDirectory, "prompts")).isDirectory()
   )
@@ -24,11 +38,6 @@ function cleanup({
       "Expected an owning Project directory with config.yaml and prompts, not symbolic links.",
     );
   configDocument(readFileSync(configPath, "utf8"), checkout, repository);
-  const entries = () =>
-    readdirSync(projectDirectory)
-      .filter((name) => !["config.yaml", "prompts"].includes(name))
-      .sort();
-  const plan = { status: "plan", projectDirectory, entries: entries() };
   if (approvedPlan === undefined && runnerStopped === undefined) return plan;
   if (runnerStopped !== true || !isDeepStrictEqual(approvedPlan, plan))
     throw new Error(
