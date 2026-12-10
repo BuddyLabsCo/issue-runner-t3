@@ -420,21 +420,60 @@ test("installed Skill validates Core configuration and effective endpoint before
   assert.match(role, /leave the Run ID unbound/);
   assert.match(role, /Never guess it from `listRuns\(\)`/);
   assert.match(role, /Worker intervention does not bind the Core Run/);
-  assert.match(role, /faulty Worker profile/);
-  assert.match(role, /preserve the authorized Issue selection/i);
-  assert.match(role, /same Supervisor Thread/);
-  assert.match(role, /observe the new Terminal for five seconds/);
-  assert.match(role, /getRunStatus\(runId\)/);
-  assert.match(role, /report the actual outcome and unfinished work/);
-  assert.match(role, /endRun\(runId\)/);
-  assert.match(role, /acknowledged request does not prove termination/i);
-  assert.match(role, /exact Runner process .*exited/);
-  assert.match(role, /ask the human whether to abandon/);
-  assert.match(role, /Report unconfirmed exit/);
+  const launchRole = role.split("## Launch Runner\n")[1]?.split("\n## ")[0];
+  assert.ok(launchRole, "Missing launch instructions");
   assert.match(
-    role,
-    /Do not restart or relinquish responsibility until exit is confirmed/,
+    launchRole,
+    /prepared settings for the first launch, or the validated restart baseline/,
   );
+  const restart = role.split("### Restart\n")[1]?.split("\n### ")[0];
+  assert.ok(restart, "Missing restart instructions");
+  assert.match(restart, /exact Runner process .*exited/);
+  assert.match(restart, /faulty Worker profile/);
+  assert.match(restart, /preserve the authorized Issue selection/i);
+  assert.match(restart, /unrelated settings and User Prompts/);
+  assert.match(restart, /prepare-delivery\.mjs/);
+  assert.match(restart, /installed Core loader/);
+  assert.match(restart, /Worker profiles.*capabilities/);
+  assert.match(restart, /effective endpoint/);
+  assert.match(
+    restart,
+    /validated.*restart baseline, replacing the original snapshot/,
+  );
+  assert.match(restart, /Do not launch a new Supervisor/);
+  assert.match(restart, /same Supervisor Thread/);
+  assert.match(restart, /observe the new Terminal for five seconds/);
+
+  const completion = role.split("### Run outcome\n")[1]?.split("\n### ")[0];
+  assert.ok(completion, "Missing completion instructions");
+  assert.match(completion, /human wake.*bound Run.*getRunStatus\(runId\)/);
+  assert.match(completion, /even without.*completion notification/);
+  assert.match(
+    completion,
+    /getRunStatus\(runId\)[\s\S]*?state is `completed`[\s\S]*?report the actual outcome and unfinished work[\s\S]*?before calling `endRun\(runId\)`/,
+  );
+  assert.match(
+    completion,
+    /status is unavailable, report the uncertainty rather than inferring success/,
+  );
+  assert.match(
+    completion,
+    /completion notification does not mean delivery succeeded/,
+  );
+  assert.match(
+    completion,
+    /endRun\(runId\)[\s\S]*?acknowledged request does not prove termination[\s\S]*?Check the exact launch Terminal for evidence that the Runner command ended[\s\S]*?Report unconfirmed exit[\s\S]*?Do not restart or relinquish responsibility until exit is confirmed/i,
+  );
+  assert.match(
+    completion,
+    /process exit or return to the shell after that command/,
+  );
+  assert.match(
+    completion,
+    /missing Run in Core or a closed or idle Native Turn alone is not process exit evidence/,
+  );
+
+  assert.match(role, /ask the human whether to abandon/);
   assert.match(role, /authorized cancellation or abandonment/);
   assert.match(role, /retained recovery evidence/);
   assert.match(role, /human must wake you/);
