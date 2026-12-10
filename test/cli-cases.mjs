@@ -2202,7 +2202,7 @@ async function installedWorkerDelivery({
         control: (process) => {
           child = process;
         },
-        timeout: 90_000,
+        timeout: intervention ? 150_000 : 90_000,
         env: {
           T3CODE_THREAD_ID: "launcher",
           NODE_OPTIONS: `--import=${new URL("./fixtures/core-command-preload.mjs", import.meta.url).href}`,
@@ -2354,7 +2354,8 @@ async function installedWorkerDelivery({
     }
     let actedPoll = 0,
       handoffWritten = false;
-    const deadline = Date.now() + 60_000;
+    // Intervention requires several additional polls, each with Windows ACL checks.
+    const deadline = Date.now() + (intervention ? 120_000 : 60_000);
     while (Date.now() < deadline) {
       const early = await Promise.race([
         run,

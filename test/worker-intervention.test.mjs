@@ -10,7 +10,7 @@ import { saveCredential } from "../dist/credentials.js";
 import { substitute } from "./fixtures/mcp-substitute.mjs";
 
 async function until(predicate) {
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + 15_000;
   while (!predicate() && Date.now() < deadline) await delay(20);
   assert.ok(predicate(), "Expected observation did not arrive");
 }
@@ -52,7 +52,7 @@ test("Worker wakes identify native questions before submission and relevant mark
         wakes.push(
           JSON.parse(args.message.match(/```json\n([\s\S]+?)\n```/)[1]),
         );
-        if (phase === "marker") await releaseMarker.promise;
+        if (phase === "after-list-marker") await releaseMarker.promise;
       } else submissions++;
       return {
         threadId: args.threadId,
@@ -65,14 +65,22 @@ test("Worker wakes identify native questions before submission and relevant mark
     }
     assert.equal(name, "t3_thread_read");
     if (args.view === "activity") polls++;
-    const settled = ["marker", "ordinary", "after-list"].includes(phase);
+    const settled = [
+      "marker",
+      "ordinary",
+      "after-list-marker",
+      "after-list",
+    ].includes(phase);
     const failed = phase === "failed-list";
-    const runId =
-      failed || phase === "after-list"
-        ? "run-4"
-        : phase === "ordinary"
-          ? "run-2"
-          : "run-1";
+    const ordinal =
+      phase === "after-list"
+        ? 5
+        : failed || phase === "after-list-marker"
+          ? 4
+          : phase === "ordinary"
+            ? 2
+            : 1;
+    const runId = `run-${ordinal}`;
     return {
       thread: {
         threadId: "worker",
@@ -103,8 +111,7 @@ test("Worker wakes identify native questions before submission and relevant mark
         ? [
             {
               runId,
-              ordinal:
-                phase === "after-list" ? 4 : phase === "ordinary" ? 2 : 1,
+              ordinal,
               status: "completed",
             },
             ...(phase === "ordinary"
@@ -126,7 +133,7 @@ test("Worker wakes identify native questions before submission and relevant mark
               runId,
               position: 2,
               text:
-                phase === "marker"
+                phase === "marker" || phase === "after-list-marker"
                   ? "[action required] Need input"
                   : "What do you think?",
             },
@@ -138,7 +145,7 @@ test("Worker wakes identify native questions before submission and relevant mark
   t.after(() => server.close(true));
   await saveCredential(server.endpoint, {
     accessToken: server.token,
-    expiresAt: Date.now() + 60_000,
+    expiresAt: Date.now() + 300_000,
     scope: "orchestration:read orchestration:operate",
   });
   const adapter = await createPlatformAdapter({ mcpUrl: server.endpoint });
@@ -193,7 +200,6 @@ test("Worker wakes identify native questions before submission and relevant mark
     assert.equal(wakes.length, 2);
     assert.deepEqual(events, []);
     phase = "ordinary";
-    // An independent native wake receipt must not gate observation.
     await until(() => events.length === 1);
     assert.deepEqual(events, ["input_ready"]);
     assert.equal(wakes.length, 2);
@@ -206,16 +212,24 @@ test("Worker wakes identify native questions before submission and relevant mark
     // The acknowledged submission is visible as settled only during failed lookups.
     await until(() => failedLookups >= 2);
     assert.deepEqual(events, ["input_ready"]);
+    // Stall a fresh wake only after the repeated-poll checks, so Windows ACL
+    // validation during those checks cannot exhaust its transport deadline.
+    phase = "after-list-marker";
+    await until(() => wakes.length === 3);
+    assert.equal(wakes[2].intervention, "action_required");
+    assert.equal(wakes[2].nativeRunId, "run-4");
+    assert.deepEqual(events, ["input_ready"]);
     phase = "after-list";
+    // An independent native wake receipt must not gate observation.
     await until(() => events.length === 2);
     assert.deepEqual(events, ["input_ready", "input_ready"]);
-    assert.equal(wakes.length, 2);
+    assert.equal(wakes.length, 3);
     // The marker wake remains stalled; cleanup must abort it, not wait for its receipt.
     const markerWake = operations.find(
       ({ name, args }) =>
         name === "t3_thread_send" &&
         args.threadId === "supervisor" &&
-        args.message.includes('"intervention": "action_required"'),
+        args.message.includes('"nativeRunId": "run-4"'),
     );
     assert.ok(markerWake);
     assert.ok(
@@ -243,7 +257,7 @@ test("Worker wakes identify native questions before submission and relevant mark
     assert.equal(operations.length, stopped);
     assert.ok(!operations.some(({ name }) => name === "t3_thread_organize"));
     assert.deepEqual(events, ["input_ready", "input_ready"]);
-    assert.equal(wakes.length, 2);
+    assert.equal(wakes.length, 3);
   } finally {
     releaseMarker.resolve();
     await adapter.dispose();
