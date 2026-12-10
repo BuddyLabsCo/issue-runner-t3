@@ -316,26 +316,138 @@ test("installed credential storage can save and read a private credential", asyn
   );
 });
 
-test("installed Runner includes its discoverable companion skill", async () => {
-  const source = await readFile(
-    join(packageRoot, "skills", "issue-runner-t3", "SKILL.md"),
+test("installed Runner replaces the complete version-matched Skill bundle only after approval", async () => {
+  const { home, cli } = await cliFixture();
+  const manifest = JSON.parse(
+    await readFile(join(packageRoot, "package.json"), "utf8"),
+  );
+  const coreEntry = createRequire(join(packageRoot, "package.json")).resolve(
+    "issue-runner-core/cli",
+  );
+  const coreRoot = resolve(coreEntry, "../..");
+  assert.equal(
+    await realpath(coreRoot),
+    await realpath(join(packageRoot, "node_modules", "issue-runner-core")),
+  );
+  assert.equal(
+    JSON.parse(await readFile(join(coreRoot, "package.json"), "utf8")).version,
+    "2.0.0",
+  );
+  const handoff = await readFile(
+    join(coreRoot, "skills", "issue-runner-handoff", "SKILL.md"),
     "utf8",
   );
-  const [, metadata] = source.split("---");
-  assert.equal(parse(metadata).name, "issue-runner-t3");
-  assert.ok(
-    (
-      await stat(
-        join(
-          packageRoot,
-          "skills",
-          "issue-runner-t3",
-          "scripts",
-          "launch-terminal.mjs",
-        ),
-      )
-    ).isFile(),
+  assert.equal(parse(handoff.split("---")[1]).name, "issue-runner-handoff");
+  assert.match(handoff, /pr_title/);
+  assert.match(handoff, /pr_body/);
+  const bundle = join(packageRoot, "skills", "issue-runner-t3");
+  const skillDirectory = join(home, "skills", "issue-runner-t3");
+  await mkdir(skillDirectory, { recursive: true });
+  await writeFile(join(skillDirectory, "SKILL.md"), "old skill");
+  await writeFile(join(skillDirectory, "obsolete.md"), "obsolete template");
+  const sync = (input) =>
+    runSkillHelper(cli, packageRoot, "install-skill.mjs", {
+      skillDirectory,
+      ...input,
+    });
+  const inspect = await sync({});
+  assert.equal(inspect.code, 0, inspect.output);
+  assert.deepEqual(JSON.parse(inspect.output), {
+    version: manifest.version,
+    coreVersion: "2.0.0",
+    matches: false,
+  });
+  for (const input of [
+    { approvedVersion: manifest.version },
+    { approvedVersion: "0.0.0", runnerStopped: true },
+  ]) {
+    const refused = await sync(input);
+    assert.notEqual(refused.code, 0, refused.output);
+    assert.equal(
+      await readFile(join(skillDirectory, "SKILL.md"), "utf8"),
+      "old skill",
+    );
+    assert.equal(
+      await readFile(join(skillDirectory, "obsolete.md"), "utf8"),
+      "obsolete template",
+    );
+  }
+  const installed = await sync({
+    approvedVersion: manifest.version,
+    runnerStopped: true,
+  });
+  assert.equal(installed.code, 0, installed.output);
+  assert.deepEqual(JSON.parse(installed.output), {
+    version: manifest.version,
+    coreVersion: "2.0.0",
+    matches: true,
+  });
+  const files = (
+    await readdir(bundle, { recursive: true, withFileTypes: true })
+  )
+    .filter((entry) => entry.isFile())
+    .map((entry) => resolve(entry.parentPath, entry.name));
+  for (const file of files) {
+    const relative = file.slice(bundle.length + 1);
+    assert.deepEqual(
+      await readFile(join(skillDirectory, relative)),
+      await readFile(file),
+    );
+  }
+  for (const file of [
+    "supervisor",
+    "recovery-agent",
+    "delivery-task",
+    "recovery-task",
+    "supervisor-wake",
+    "recovery-wake",
+    "worker-intervention",
+    "recovery-resume",
+  ]) {
+    assert.ok(
+      (
+        await readFile(join(skillDirectory, "references", file + ".md"), "utf8")
+      ).trim(),
+    );
+  }
+  assert.equal(
+    parse(
+      (await readFile(join(skillDirectory, "SKILL.md"), "utf8")).split(
+        "---",
+      )[1],
+    ).name,
+    "issue-runner-t3",
   );
+  await assert.rejects(stat(join(skillDirectory, "obsolete.md")), {
+    code: "ENOENT",
+  });
+  assert.deepEqual(JSON.parse((await sync({})).output), {
+    version: manifest.version,
+    coreVersion: "2.0.0",
+    matches: true,
+  });
+  assert.deepEqual(
+    JSON.parse(
+      await readFile(join(skillDirectory, "bundle-version.json"), "utf8"),
+    ),
+    {
+      version: manifest.version,
+      coreVersion: "2.0.0",
+    },
+  );
+  const fresh = join(home, "other-provider", "skills", "issue-runner-t3");
+  const freshInstall = await sync({
+    skillDirectory: fresh,
+    approvedVersion: manifest.version,
+    runnerStopped: true,
+  });
+  assert.equal(freshInstall.code, 0, freshInstall.output);
+  assert.equal(JSON.parse(freshInstall.output).matches, true);
+  await writeFile(
+    join(skillDirectory, "references", "supervisor.md"),
+    "stale role",
+  );
+  assert.equal(JSON.parse((await sync({})).output).matches, false);
 });
 
 test("installed Skill prepares an independent Recovery Thread with its full role and exception context", async () => {
@@ -3687,6 +3799,7 @@ async function projectInitFixture() {
     configPath,
     request,
     init,
+    cli,
   };
 }
 
@@ -3794,6 +3907,85 @@ test("installed Skill drafts and initializes an approved Core Project without ov
     await readFile(reviewPath + ".bak", "utf8"),
     draft.prompts.review,
   );
+});
+
+test("installed Skill cleans only the approved owning Project state and preserves configuration and User Prompts", async () => {
+  const { projectDirectory, configPath, request, init, cli, checkout } =
+    await projectInitFixture();
+  const draft = JSON.parse((await init(request)).output);
+  const initialized = await init({ ...request, approvedDraft: draft });
+  assert.equal(initialized.code, 0, initialized.output);
+  const state = join(projectDirectory, "state");
+  const hidden = join(projectDirectory, ".checkpoint");
+  const outside = join(checkout, "keep.txt");
+  await mkdir(state);
+  await writeFile(join(state, "run.json"), "state");
+  await writeFile(hidden, "checkpoint");
+  await writeFile(outside, "outside");
+  await symlink(
+    checkout,
+    join(projectDirectory, "linked-checkout"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  await writeFile(
+    join(projectDirectory, "prompts", "extra.md"),
+    "extra prompt",
+  );
+  const cleanup = (input) =>
+    runSkillHelper(cli, packageRoot, "cleanup-project.mjs", {
+      ...request,
+      ...input,
+    });
+  const inspected = await cleanup({});
+  assert.equal(inspected.code, 0, inspected.output);
+  const plan = JSON.parse(inspected.output);
+  assert.deepEqual(plan, {
+    status: "plan",
+    projectDirectory,
+    entries: [".checkpoint", "linked-checkout", "state"],
+  });
+  assert.equal(await readFile(hidden, "utf8"), "checkpoint");
+  const unconfirmed = await cleanup({ approvedPlan: plan });
+  assert.notEqual(unconfirmed.code, 0);
+  const originalConfig = await readFile(configPath, "utf8");
+  await writeFile(
+    configPath,
+    stringify({ ...parse(originalConfig), repository: "other/demo" }),
+  );
+  const wrongOwner = await cleanup({ approvedPlan: plan, runnerStopped: true });
+  assert.notEqual(wrongOwner.code, 0);
+  assert.equal(await readFile(hidden, "utf8"), "checkpoint");
+  await writeFile(configPath, originalConfig);
+  await writeFile(
+    join(projectDirectory, "new-state"),
+    "appeared since approval",
+  );
+  const stale = await cleanup({ approvedPlan: plan, runnerStopped: true });
+  assert.notEqual(stale.code, 0);
+  assert.equal(await readFile(hidden, "utf8"), "checkpoint");
+  const updatedPlan = JSON.parse((await cleanup({})).output);
+  const cleaned = await cleanup({
+    approvedPlan: updatedPlan,
+    runnerStopped: true,
+  });
+  assert.equal(cleaned.code, 0, cleaned.output);
+  assert.equal(JSON.parse(cleaned.output).status, "cleaned");
+  assert.deepEqual((await readdir(projectDirectory)).sort(), [
+    "config.yaml",
+    "prompts",
+  ]);
+  assert.equal(await readFile(configPath, "utf8"), originalConfig);
+  for (const [role, prompt] of Object.entries(draft.prompts)) {
+    assert.equal(
+      await readFile(join(projectDirectory, "prompts", role + ".md"), "utf8"),
+      prompt,
+    );
+  }
+  assert.equal(
+    await readFile(join(projectDirectory, "prompts", "extra.md"), "utf8"),
+    "extra prompt",
+  );
+  assert.equal(await readFile(outside, "utf8"), "outside");
 });
 
 test("invalid initialization proposals leave the Project untouched", async () => {

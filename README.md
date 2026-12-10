@@ -12,8 +12,9 @@ Meet the [Core prerequisites](https://github.com/BuddyLabsCo/issue-runner-core/b
 
 ### Install the companion skill
 
-Install the [companion skill](skills/issue-runner-t3/) in your T3 provider's skill directory.
-Install the `issue-runner-handoff` Skill bundled with Runner's pinned Core dependency for every Worker provider. Setup checks that the installed Skills match their respective bundles.
+Install the complete [companion Skill](skills/issue-runner-t3/) from the installed npm package into your T3 provider's active Skill directory, not from the repository's latest branch. Locate the package with `npm root -g`, then run the bundled `scripts/install-skill.mjs` with Node. Supply a JSON request (file argument or stdin) with the absolute `skillDirectory`, `approvedVersion` matching the installed CLI version, and `runnerStopped: true` after confirming Runner has stopped. The result must report `matches: true`.
+
+Install the `issue-runner-handoff` Skill from the Core dependency resolved by the installed Runner package for every Worker provider. Setup checks the full companion bundle and Handoff Skill compatibility.
 
 ### MCP URL
 
@@ -60,9 +61,11 @@ In the T3 Project conversation:
 
 1. `$issue-runner-t3 setup` — inspect prerequisites, including Full Access, outside-client authorization, and global Core MCP registration. Approve any installation, repair or settings change before it happens.
 2. `$issue-runner-t3 init` — review the owning Project's proposed Core settings, five Worker profiles and User Prompts. Approve the draft before initialization creates files. Existing Projects are preserved.
-3. `$issue-runner-t3 run` — launch Runner.
-4. `$issue-runner-t3 upgrade` — update Runner and the Skill.
-5. `$issue-runner-t3 cleanup` — remove Project state, preserving `config.yaml` and `prompts/`.
+3. `$issue-runner-t3 run` — start a dedicated Supervisor for the authorized Delivery Task. The Supervisor launches Runner in its Integrated Terminal and coordinates delivery. You can also ask the AI to deliver Issues without explicitly invoking the Skill.
+4. `$issue-runner-t3 upgrade` — check versions before proposing an upgrade. Approve the target version and confirm Runner has stopped before updating the CLI and complete Skill bundle together.
+5. `$issue-runner-t3 cleanup` — review the owning Project's deletion plan, confirm Runner has stopped, and approve cleanup. Preserve `config.yaml` and all User Prompts under `prompts/`.
+
+The CLI's delivery commands are internal entry points for the Supervisor, not an alternative human-operated workflow.
 
 ## Configuration
 
