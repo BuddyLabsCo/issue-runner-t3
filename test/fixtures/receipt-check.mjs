@@ -5,7 +5,8 @@ const [endpoint, scenario] = process.argv.slice(2);
 const adapter = await createPlatformAdapter({ mcpUrl: endpoint });
 const start = () =>
   adapter.startSession({
-    command: "t3 start --provider codex --model test",
+    command:
+      "t3 start --provider codex --model test --option effort=high --option speed=fast",
     cwd: process.cwd(),
     label: "test",
     signal: new AbortController().signal,
@@ -25,6 +26,12 @@ if (scenario === "wrong-project") {
     assert.doesNotMatch(error.message, /disposable-/);
     return true;
   });
+} else if (scenario.startsWith("launch-")) {
+  await assert.rejects(start(), (error) => {
+    assert.match(error.message, /acknowledge an idle Worker Thread launch/);
+    console.log(error.message);
+    return true;
+  });
 } else if (scenario === "foreign-cwd") {
   await assert.rejects(start(), /not belong to the T3 Project/);
 } else if (scenario === "wrong-worktree") {
@@ -42,10 +49,14 @@ if (scenario === "wrong-project") {
     assignmentId: "assignment",
     text: "Test",
   };
-  await assert.rejects(
-    adapter.sendMessage(handle, message),
-    /acknowledge|Cannot complete an authenticated MCP|Worktree/,
-  );
+  if (scenario.startsWith("valid-")) {
+    await adapter.sendMessage(handle, message);
+  } else {
+    await assert.rejects(
+      adapter.sendMessage(handle, message),
+      /acknowledge|Cannot complete an authenticated MCP|Worktree/,
+    );
+  }
   await assert.rejects(
     adapter.sendMessage(handle, message),
     /already submitted/,

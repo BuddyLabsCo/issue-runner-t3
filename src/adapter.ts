@@ -52,11 +52,66 @@ function startSelection(args: string[]) {
       value: option.slice(separator + 1),
     };
   });
+  if (new Set(options.map(({ id }) => id)).size !== options.length)
+    throw new Error(startUsage);
   return {
     instanceId: values.provider,
     model: values.model,
     ...(options.length ? { options } : {}),
   };
+}
+
+function matchesModelSelection(
+  received: unknown,
+  expected: ReturnType<typeof startSelection>,
+) {
+  if (
+    !received ||
+    typeof received !== "object" ||
+    !("instanceId" in received) ||
+    received.instanceId !== expected.instanceId ||
+    !("model" in received) ||
+    received.model !== expected.model
+  )
+    return false;
+  // T3's wire contract permits both the selection array and a legacy option map.
+  const options = "options" in received ? received.options : undefined;
+  const requested = expected.options ?? [];
+  if (options == null) return requested.length === 0;
+  if (Array.isArray(options))
+    return (
+      options.length === requested.length &&
+      requested.every(({ id, value }) =>
+        options.some((option) => option?.id === id && option?.value === value),
+      )
+    );
+  return (
+    typeof options === "object" &&
+    Object.keys(options).length === requested.length &&
+    requested.every(
+      ({ id, value }) =>
+        Object.hasOwn(options, id) &&
+        (options as Record<string, unknown>)[id] === value,
+    )
+  );
+}
+
+function isRunStatus(status: unknown) {
+  return (
+    typeof status === "string" &&
+    [
+      "preparing",
+      "queued",
+      "starting",
+      "running",
+      "waiting",
+      "completed",
+      "interrupted",
+      "failed",
+      "cancelled",
+      "rolled_back",
+    ].includes(status)
+  );
 }
 
 function hasInactiveRunStatus(thread: Record<string, unknown>) {
@@ -258,16 +313,16 @@ async function archiveThread(
     await assertEmptyQueue(endpoint, threadId, busy);
     // A held turn may have started while the queue was being read.
     if (await readArchivedOrRequireIdle()) return;
+    const receipt = await call(endpoint, "t3_thread_organize", {
+      threadId,
+      action: "archive",
+    });
+    if (!acknowledgedSequence(receipt.sequence))
+      throw new Error("T3 did not acknowledge thread archival.");
   } catch (error) {
     if (error instanceof ThreadNotFoundError) return;
     throw error;
   }
-  const receipt = await call(endpoint, "t3_thread_organize", {
-    threadId,
-    action: "archive",
-  });
-  if (!acknowledgedSequence(receipt.sequence))
-    throw new Error("T3 did not acknowledge thread archival.");
 }
 
 interface OwnedSession {
@@ -291,6 +346,13 @@ async function readProjectRoot(endpoint: string, projectId: string) {
   const projectRoot = await realpath(project.workspaceRoot);
   if (!(await stat(projectRoot)).isDirectory())
     throw new Error("T3 Project workspace root is not a directory.");
+  const { stdout } = await promisify(execFile)(
+    "git",
+    ["rev-parse", "--show-toplevel"],
+    { cwd: projectRoot },
+  );
+  if (!(await sameWorktree(stdout.trim(), projectRoot)))
+    throw new Error("Project root is not the checkout root.");
   return projectRoot;
 }
 
@@ -357,7 +419,9 @@ async function launchWorker(
       !nativeId(result.threadId) ||
       result.threadId === launcherId ||
       result.projectId !== projectId ||
-      result.runId !== null
+      result.runId !== null ||
+      result.status !== null ||
+      !matchesModelSelection(result.modelSelection, modelSelection)
     )
       throw new Error("T3 did not acknowledge an idle Worker Thread launch.");
     const thread = await readThread(
@@ -426,6 +490,7 @@ async function sendWorkerMessage(
       receipt.threadId !== threadId ||
       !nativeId(receipt.messageId) ||
       !nativeId(receipt.runId) ||
+      !isRunStatus(receipt.status) ||
       (receipt.delivery !== "started" && receipt.delivery !== "queued")
     )
       throw new Error("T3 did not acknowledge queued message delivery.");

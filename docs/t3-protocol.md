@@ -88,14 +88,14 @@ sequenceDiagram
     T-->>P: Project and workspace root
     Note over P: Verify Core's canonical stage Worktree belongs to the Project
     P->>T: t3_thread_launch (existing_worktree, no message)
-    T-->>P: threadId, projectId, runId null
+    T-->>P: threadId, projectId, matching modelSelection, runId and status null
     P->>T: t3_thread_read (launched threadId)
     T-->>P: Exact idle top-level Thread, Worktree, title and model
     Note over P: Return threadId to Core as nativeSessionReference
     P->>T: t3_thread_read (owned threadId)
     T-->>P: Verified identity and Worktree
     P->>T: t3_thread_send (threadId, mode queue)
-    T-->>P: threadId, messageId, runId, started or queued
+    T-->>P: threadId, messageId, runId, native run status, started or queued
     Note over P,T: Delivery acknowledgement, not task completion
 ```
 
