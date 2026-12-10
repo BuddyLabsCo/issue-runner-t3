@@ -1,10 +1,22 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMap, parseDocument } from "yaml";
+import { callMcp } from "../../../dist/authorization.js";
+import { normalizeEndpoint } from "../../../dist/credentials.js";
 
 const positiveIssue = (number) => Number.isSafeInteger(number) && number > 0;
 
@@ -164,26 +176,104 @@ function configDocument(source, checkout, repository) {
   return document;
 }
 
-function validateProfiles(config, selection) {
-  const roles = ["implement", "ciRepair", "conflictRepair"];
-  if (config.workflow?.review !== false || config.agents?.review !== undefined)
-    roles.push("review");
-  if (
-    selection.kind === "document" ||
-    config.workflow?.docMaintainTriggerLabel ||
-    config.agents?.documentation !== undefined
-  )
-    roles.push("documentation");
-  for (const role of roles) {
-    const profile = config.agents?.[role];
-    if (
-      typeof profile?.start !== "string" ||
-      !profile.start.trim() ||
-      typeof profile.resume !== "string" ||
-      !profile.resume.includes("{sessionref}")
-    )
-      throw new Error(`Invalid Worker profile: ${role}.`);
+async function loadEffectiveConfig(projectKey, source, prompts, selection) {
+  // Core's pinned package has no public validation export. Reuse its installed
+  // loader on a disposable Project rather than maintain another schema or run Core.
+  const { loadProject } = await import(
+    new URL("config.js", import.meta.resolve("issue-runner-core/cli"))
+  );
+  const scratch = mkdtempSync(join(tmpdir(), "issue-runner-validate-"));
+  try {
+    const project = join(scratch, projectKey);
+    mkdirSync(join(project, "prompts"), { recursive: true });
+    for (const prompt of prompts)
+      copyFileSync(prompt, join(project, "prompts", basename(prompt)));
+    writeFileSync(join(project, "config.yaml"), source, { mode: 0o600 });
+    const { config } = await loadProject(scratch, projectKey, {
+      requireDocumentationMaintenance: selection.kind === "document",
+    });
+    return config;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+function validateProfiles(config, capabilities, thread) {
+  if (
+    capabilities?.parentThreadId !== thread.threadId ||
+    capabilities.runtimeMode !== "full-access" ||
+    !Array.isArray(capabilities.providers)
+  )
+    throw new Error(
+      "Verify T3 capabilities for the invoking Full Access Thread.",
+    );
+  for (const [role, profile] of Object.entries(config.agents)) {
+    if (!profile) continue;
+    const invalid = () =>
+      new Error(`Invalid or unavailable T3 Worker profile: ${role}.`);
+    if (
+      (profile.agent !== undefined && profile.agent !== "t3") ||
+      !/^t3\s+resume\s+\{sessionref\}$/.test(profile.resume.trim())
+    )
+      throw invalid();
+    const [tool, action, ...args] = profile.start.trim().split(/\s+/);
+    if (tool !== "t3" || action !== "start") throw invalid();
+    const { values, tokens } = parseArgs({
+      args,
+      options: {
+        provider: { type: "string" },
+        model: { type: "string" },
+        option: { type: "string", multiple: true },
+      },
+      tokens: true,
+    });
+    if (
+      tokens.filter((t) => t.kind === "option" && t.name === "provider")
+        .length !== 1 ||
+      tokens.filter((t) => t.kind === "option" && t.name === "model").length !==
+        1
+    )
+      throw invalid();
+    const provider = capabilities.providers.find(
+      (p) =>
+        p.providerInstanceId === values.provider && p.canRunChildTask === true,
+    );
+    const model = provider?.models?.find((m) => m.id === values.model);
+    if (
+      !model ||
+      (provider.runtimeModes && !provider.runtimeModes.includes("full-access"))
+    )
+      throw invalid();
+    const seen = new Set();
+    for (const option of values.option ?? []) {
+      const separator = option.indexOf("=");
+      const id = option.slice(0, separator);
+      const value = option.slice(separator + 1);
+      if (
+        separator <= 0 ||
+        !value ||
+        seen.has(id) ||
+        !model.options
+          ?.find((o) => o.id === id)
+          ?.values?.some((v) => String(v) === value)
+      )
+        throw invalid();
+      seen.add(id);
+    }
+  }
+}
+
+async function authorizeDelivery(endpoint, thread) {
+  const { thread: actual } = await callMcp(endpoint, "t3_thread_read", {
+    threadId: thread.threadId,
+  });
+  if (
+    actual?.threadId !== thread.threadId ||
+    actual.projectId !== thread.projectId
+  )
+    throw new Error(
+      "The effective T3 endpoint cannot verify the invoking Thread and owning Project.",
+    );
 }
 
 function readTracker(path, paginate) {
@@ -198,10 +288,15 @@ function readTracker(path, paginate) {
 }
 
 // Prepare native launch arguments only. The calling AI owns the native Thread launch.
-export function prepareDelivery(request, tracker = readTracker) {
+export async function prepareDelivery(
+  request,
+  tracker = readTracker,
+  authorize = authorizeDelivery,
+) {
   const {
     project,
     thread,
+    capabilities,
     selection,
     launchDirectory,
     originalConfigYaml,
@@ -224,7 +319,6 @@ export function prepareDelivery(request, tracker = readTracker) {
     configYaml === undefined
       ? current
       : configDocument(configYaml, checkout, repository);
-  validateProfiles(effective.toJS(), selection);
   if (!isDeepStrictEqual(current.toJS().issueList, effective.toJS().issueList))
     throw new Error(
       "Select Issues through the Delivery Task selection, not the config draft.",
@@ -269,6 +363,23 @@ export function prepareDelivery(request, tracker = readTracker) {
     configYaml === undefined && selected.issueList === undefined
       ? original
       : effective.toString();
+  const config = await loadEffectiveConfig(
+    projectKey,
+    effectiveYaml,
+    prompts,
+    selection,
+  );
+  validateProfiles(config, capabilities, thread);
+  // Use the endpoint field consumed by the installed Core contract. Core 2.0
+  // uses platformAdapter; the currently pinned Core 1.x uses terminalPlugins.
+  const endpointSettings = config.platformAdapter ?? config.terminalPlugins;
+  if (config.platformAdapter === undefined && effective.has("platformAdapter"))
+    throw new Error(
+      "platformAdapter requires Core 2.0; use terminalPlugins for the installed Core version.",
+    );
+  if (config.platformAdapter !== undefined && effective.has("terminalPlugins"))
+    throw new Error("Use platformAdapter with Core 2.0, not terminalPlugins.");
+  await authorize(normalizeEndpoint(endpointSettings?.mcpUrl), thread);
   const command = `issue-runner-t3 run --project=${projectKey} ${selected.args.join(" ")}`;
   const roleDefinitionPath = fileURLToPath(
     new URL("../references/supervisor.md", import.meta.url),
@@ -311,7 +422,7 @@ if (
 ) {
   try {
     const request = JSON.parse(readFileSync(process.argv[2] ?? 0, "utf8"));
-    console.log(JSON.stringify(prepareDelivery(request), null, 2));
+    console.log(JSON.stringify(await prepareDelivery(request), null, 2));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

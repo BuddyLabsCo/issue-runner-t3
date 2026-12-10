@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { openSync, closeSync, readFileSync } from "node:fs";
 import {
   chmod,
@@ -22,6 +23,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, before, describe, test } from "node:test";
 import { parse, stringify } from "yaml";
 import { substitute, unauthorized } from "./fixtures/mcp-substitute.mjs";
+import {
+  configureDeliveryProject,
+  deliveryCapabilities,
+  deliveryContext,
+} from "./fixtures/delivery-project.mjs";
 
 let root, bin, packageRoot;
 function windowsPowerShellEnv(overrides) {
@@ -224,37 +230,44 @@ test("installed Runner includes its discoverable companion skill", async () => {
   );
 });
 
-test("installed Skill prepares a native Supervisor launch with its full Markdown definition", async () => {
-  const { home, launch } = await cliFixture();
+test("installed Skill validates Core configuration and effective endpoint before preparing the native Supervisor", async (t) => {
+  const { home, launch, cli } = await cliFixture();
   const { checkout } = await gitFixture(home, launch);
   execFileSync(
     "git",
     ["remote", "set-url", "origin", "https://github.com/fixture/demo.git"],
     { cwd: checkout },
   );
-  const project = join(launch, "demo");
-  await mkdir(join(project, "prompts"), { recursive: true });
-  const profile = {
-    start: "t3 start --provider fixture --model current",
-    resume: "t3 resume {sessionref}",
+  let changedProject = "other-project";
+  const threadResponse = (projectId) => (name, args) => {
+    assert.equal(name, "t3_thread_read");
+    assert.equal(args.threadId, "invoker");
+    return { thread: { threadId: "invoker", projectId } };
   };
-  const configuration = stringify({
-    repository: "fixture/demo",
+  const server = await substitute(threadResponse("project"));
+  const changed = await substitute((name, args) =>
+    threadResponse(changedProject)(name, args),
+  );
+  t.after(() => Promise.all([server.close(true), changed.close(true)]));
+  assert.equal(
+    (await cli(["auth", "login", server.endpoint], { approve })).code,
+    0,
+  );
+  const coreEntry = createRequire(join(packageRoot, "package.json")).resolve(
+    "issue-runner-core/cli",
+  );
+  const core = await import(new URL("config.js", pathToFileURL(coreEntry)));
+  const {
+    config,
+    configPath,
+    original: configuration,
+  } = await configureDeliveryProject(
+    core,
+    launch,
     checkout,
-    issueList: [7],
-    agents: Object.fromEntries(
-      [
-        "implement",
-        "review",
-        "ciRepair",
-        "conflictRepair",
-        "documentation",
-      ].map((role) => [role, profile]),
-    ),
-  });
-  await writeFile(join(project, "config.yaml"), configuration);
-  for (const role of ["implement", "review", "documentation"])
-    await writeFile(join(project, "prompts", `${role}.md`), role);
+    "current",
+    server.endpoint,
+  );
   const skill = join(packageRoot, "skills", "issue-runner-t3");
   const request = {
     project: { id: "project", workspaceRoot: checkout },
@@ -264,16 +277,18 @@ test("installed Skill prepares a native Supervisor launch with its full Markdown
       runtimeMode: "full-access",
       worktreePath: null,
     },
+    capabilities: deliveryCapabilities("invoker"),
     launchDirectory: launch,
     selection: { kind: "document" },
   };
-  const args = JSON.parse(
-    execFileSync(
-      process.execPath,
-      [join(skill, "scripts", "prepare-delivery.mjs")],
-      { input: JSON.stringify(request), encoding: "utf8" },
-    ),
-  );
+  const prepare = (input) =>
+    cli([], {
+      entry: join(skill, "scripts", "prepare-delivery.mjs"),
+      control: (child) => child.stdin.end(JSON.stringify(input)),
+    });
+  const result = await prepare(request);
+  assert.equal(result.code, 0, result.output);
+  const args = JSON.parse(result.output);
   assert.deepEqual(args.workspaceStrategy, { type: "root" });
   assert.ok(!Object.hasOwn(args, "modelSelection"));
   const role = await readFile(
@@ -286,11 +301,46 @@ test("installed Skill prepares a native Supervisor launch with its full Markdown
   assert.match(role, /exact Terminal for five seconds/);
   assert.match(role, /end the Native Turn and wait for events/);
   assert.ok(args.message.includes(configuration));
-  assert.match(args.message, /issue-runner-t3 run --project=demo --document/);
   assert.equal(
-    await readFile(join(project, "config.yaml"), "utf8"),
-    configuration,
+    deliveryContext(args.message).command,
+    "issue-runner-t3 run --project=demo --document",
   );
+  assert.equal(await readFile(configPath, "utf8"), configuration);
+  const draft = structuredClone(config);
+  (draft.platformAdapter ?? draft.terminalPlugins).mcpUrl = changed.endpoint;
+  const edited = {
+    ...request,
+    originalConfigYaml: configuration,
+    configYaml: stringify(draft),
+  };
+  const refused = await prepare(edited);
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.output, /Missing credentials/);
+  assert.ok(refused.output.includes(changed.endpoint));
+  assert.doesNotMatch(refused.output, /clientRequestId/);
+  assert.equal(await readFile(configPath, "utf8"), configuration);
+  assert.equal(
+    (await cli(["auth", "login", changed.endpoint], { approve })).code,
+    0,
+  );
+  const wrongProject = await prepare(edited);
+  assert.notEqual(wrongProject.code, 0);
+  assert.match(wrongProject.output, /effective T3 endpoint cannot verify/);
+  assert.equal(await readFile(configPath, "utf8"), configuration);
+  changedProject = "project";
+  const reads = changed.state.finishedToolResponses.length;
+  const accepted = await prepare(edited);
+  assert.equal(accepted.code, 0, accepted.output);
+  assert.ok(changed.state.finishedToolResponses.length > reads);
+  const saved = await readFile(configPath, "utf8");
+  assert.ok(JSON.parse(accepted.output).message.includes(saved));
+  assert.equal(
+    (parse(saved).platformAdapter ?? parse(saved).terminalPlugins).mcpUrl,
+    changed.endpoint,
+  );
+  await core.loadProject(launch, "demo", {
+    requireDocumentationMaintenance: true,
+  });
 });
 
 test("run refuses missing or blank launcher thread before authorization", async () => {

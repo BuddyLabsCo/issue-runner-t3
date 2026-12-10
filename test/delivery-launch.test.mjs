@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { parse, stringify } from "yaml";
+import {
+  configureDeliveryProject,
+  deliveryCapabilities,
+  deliveryContext,
+} from "./fixtures/delivery-project.mjs";
+const core = await import(
+  new URL("config.js", import.meta.resolve("issue-runner-core/cli"))
+);
 import { prepareDelivery } from "../skills/issue-runner-t3/scripts/prepare-delivery.mjs";
 
 async function fixture(t) {
@@ -31,33 +39,13 @@ async function fixture(t) {
   );
   git("remote", "add", "origin", "https://github.com/fixture/demo.git");
   git("worktree", "add", "--detach", worktree);
-  await mkdir(join(launchDirectory, "demo", "prompts"), { recursive: true });
-  for (const prompt of ["implement", "review", "documentation"])
-    await writeFile(
-      join(launchDirectory, "demo", "prompts", `${prompt}.md`),
-      `${prompt} instructions`,
-    );
-  const profile = {
-    start: "t3 start --provider fixture --model old",
-    resume: "t3 resume {sessionref}",
-  };
-  const config = {
-    repository: "fixture/demo",
+  await mkdir(launchDirectory);
+  const { config, original } = await configureDeliveryProject(
+    core,
+    launchDirectory,
     checkout,
-    issueList: [7],
-    workflow: { review: true },
-    agents: Object.fromEntries(
-      [
-        "implement",
-        "review",
-        "ciRepair",
-        "conflictRepair",
-        "documentation",
-      ].map((role) => [role, { ...profile }]),
-    ),
-  };
-  const original = stringify(config);
-  await writeFile(configPath, original);
+    "old",
+  );
   const request = {
     project: { id: "owning-project", workspaceRoot: checkout },
     thread: {
@@ -66,6 +54,7 @@ async function fixture(t) {
       worktreePath: worktree,
       runtimeMode: "full-access",
     },
+    capabilities: deliveryCapabilities("invoking-thread"),
     launchDirectory,
     selection: { kind: "children", parent: 10, issues: [11, 12] },
   };
@@ -95,23 +84,50 @@ async function fixture(t) {
       repository_url: "https://api.github.com/repos/fixture/demo",
     };
   };
-  return { request, config, original, configPath, tracker, queries };
+  const authorized = [];
+  const authorize = async (endpoint) => {
+    authorized.push(endpoint);
+  };
+  return {
+    request,
+    config,
+    original,
+    configPath,
+    tracker,
+    queries,
+    authorize,
+    authorized,
+  };
 }
 
 test("a Worktree request prepares the owning Project and transfers edited settings to an independent Supervisor", async (t) => {
-  const { request, config, original, configPath, tracker, queries } =
-    await fixture(t);
-  config.agents.implement.start = "t3 start --provider fixture --model new";
+  const {
+    request,
+    config,
+    original,
+    configPath,
+    tracker,
+    queries,
+    authorize,
+    authorized,
+  } = await fixture(t);
+  config.agents.implement.start =
+    "t3 start --provider fixture --model new --option effort=high";
+  (config.platformAdapter ?? config.terminalPlugins).mcpUrl =
+    "http://127.0.0.1:4545/mcp";
   config.workflow.review = false;
-  const launch = prepareDelivery(
+  const launch = await prepareDelivery(
     { ...request, originalConfigYaml: original, configYaml: stringify(config) },
     tracker,
+    authorize,
   );
+  await core.loadProject(request.launchDirectory, "demo");
+  assert.deepEqual(authorized, ["http://127.0.0.1:4545/mcp"]);
   const saved = parse(await readFile(configPath, "utf8"));
   assert.deepEqual(saved.issueList, [11, 12]);
   assert.equal(
     saved.agents.implement.start,
-    "t3 start --provider fixture --model new",
+    "t3 start --provider fixture --model new --option effort=high",
   );
   assert.equal(saved.workflow.review, false);
   assert.equal(
@@ -123,9 +139,9 @@ test("a Worktree request prepares the owning Project and transfers edited settin
   assert.equal(launch.runtimeMode, "full-access");
   assert.equal(Object.hasOwn(launch, "modelSelection"), false);
   assert.equal(Object.hasOwn(launch, "delegatedFrom"), false);
-  assert.match(
-    launch.message,
-    /issue-runner-t3 run --project=demo --parent 10/,
+  assert.equal(
+    deliveryContext(launch.message).command,
+    "issue-runner-t3 run --project=demo --parent 10",
   );
   assert.ok(launch.message.includes(await readFile(configPath, "utf8")));
   assert.ok(
@@ -175,11 +191,20 @@ for (const [name, selection, list, command] of [
   ],
 ]) {
   test(`${name} uses the Core selector and correct issueList effect`, async (t) => {
-    const { request, configPath, original, tracker } = await fixture(t);
-    const launch = prepareDelivery({ ...request, selection }, tracker);
-    assert.ok(
-      launch.message.includes(`issue-runner-t3 run --project=demo ${command}`),
+    const { request, configPath, original, tracker, authorize } =
+      await fixture(t);
+    const launch = await prepareDelivery(
+      { ...request, selection },
+      tracker,
+      authorize,
     );
+    assert.equal(
+      deliveryContext(launch.message).command,
+      `issue-runner-t3 run --project=demo ${command}`,
+    );
+    await core.loadProject(request.launchDirectory, "demo", {
+      requireDocumentationMaintenance: selection.kind === "document",
+    });
     const saved = await readFile(configPath, "utf8");
     assert.deepEqual(parse(saved).issueList, list);
     if (selection.kind === "issue" || selection.kind === "document")
@@ -188,7 +213,8 @@ for (const [name, selection, list, command] of [
 }
 
 test("invalid scope, identity or draft never writes Project configuration", async (t) => {
-  const { request, config, original, configPath, tracker } = await fixture(t);
+  const { request, config, original, configPath, tracker, authorize } =
+    await fixture(t);
   for (const selection of [
     { kind: "issues", issues: [11, 12], noAutoMerge: true },
     { kind: "parent", parent: 10, noAutoMerge: true },
@@ -198,34 +224,39 @@ test("invalid scope, identity or draft never writes Project configuration", asyn
     { kind: "issues", issues: [11, 11] },
     { kind: "document", issue: 42 },
   ]) {
-    assert.throws(() => prepareDelivery({ ...request, selection }, tracker));
+    await assert.rejects(() =>
+      prepareDelivery({ ...request, selection }, tracker, authorize),
+    );
     assert.equal(await readFile(configPath, "utf8"), original);
   }
-  assert.throws(
+  await assert.rejects(
     () =>
       prepareDelivery(
         { ...request, thread: { ...request.thread, projectId: "other" } },
         tracker,
+        authorize,
       ),
     /owning Project/,
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       prepareDelivery(
         { ...request, thread: { ...request.thread, runtimeMode: "auto" } },
         tracker,
+        authorize,
       ),
     /Full Access/,
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       prepareDelivery(
         { ...request, originalConfigYaml: "stale", configYaml: original },
         tracker,
+        authorize,
       ),
     /changed since/,
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       prepareDelivery(
         {
@@ -237,10 +268,11 @@ test("invalid scope, identity or draft never writes Project configuration", asyn
           }),
         },
         tracker,
+        authorize,
       ),
     /does not match/,
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       prepareDelivery(
         {
@@ -249,6 +281,7 @@ test("invalid scope, identity or draft never writes Project configuration", asyn
           configYaml: stringify({ ...config, issueList: [42] }),
         },
         tracker,
+        authorize,
       ),
     /selection/,
   );
@@ -256,18 +289,125 @@ test("invalid scope, identity or draft never writes Project configuration", asyn
 });
 
 test("a requested pull request or missing Issue cannot be delivered", async (t) => {
-  const { request, original, configPath } = await fixture(t);
+  const { request, original, configPath, authorize } = await fixture(t);
   const single = { ...request, selection: { kind: "issue", issue: 42 } };
-  assert.throws(
-    () => prepareDelivery(single, () => ({ number: 42, pull_request: {} })),
+  await assert.rejects(
+    () =>
+      prepareDelivery(
+        single,
+        () => ({
+          number: 42,
+          pull_request: {},
+          repository_url: "https://api.github.com/repos/fixture/demo",
+        }),
+        authorize,
+      ),
     /Not an Issue/,
   );
-  assert.throws(
+  await assert.rejects(
     () =>
-      prepareDelivery(single, () => {
-        throw new Error("Not found");
-      }),
+      prepareDelivery(
+        single,
+        () => {
+          throw new Error("Not found");
+        },
+        authorize,
+      ),
     /Not found/,
+  );
+  assert.equal(await readFile(configPath, "utf8"), original);
+});
+
+test("invalid effective Core and T3 settings never overwrite the original config or return launch arguments", async (t) => {
+  const {
+    request,
+    config,
+    original,
+    configPath,
+    tracker,
+    authorize,
+    authorized,
+  } = await fixture(t);
+  const cases = [
+    [
+      (draft) => {
+        draft.maxBatchSize = 0;
+      },
+      /maxBatchSize/,
+    ],
+    [
+      (draft) => {
+        draft.workflow.review = "yes";
+      },
+      /workflow.review/,
+    ],
+    [
+      (draft) => {
+        draft.agents.implement.start =
+          "t3 start --provider missing --model old";
+      },
+      /Worker profile/,
+    ],
+    [
+      (draft) => {
+        draft.agents.implement.start =
+          "t3 start --provider fixture --model missing";
+      },
+      /Worker profile/,
+    ],
+    [
+      (draft) => {
+        draft.agents.implement.start =
+          "t3 start --provider fixture --model old --option effort=invalid";
+      },
+      /Worker profile/,
+    ],
+    [
+      (draft) => {
+        draft.agents.implement.resume = "t3 resume {sessionref} extra";
+      },
+      /Worker profile/,
+    ],
+    [
+      (draft) => {
+        (draft.platformAdapter ?? draft.terminalPlugins).mcpUrl =
+          "http://example.com/mcp";
+      },
+      /MCP URL/,
+    ],
+  ];
+  for (const [edit, error] of cases) {
+    const draft = structuredClone(config);
+    edit(draft);
+    await assert.rejects(
+      () =>
+        prepareDelivery(
+          {
+            ...request,
+            originalConfigYaml: original,
+            configYaml: stringify(draft),
+          },
+          tracker,
+          authorize,
+        ),
+      error,
+    );
+    assert.equal(await readFile(configPath, "utf8"), original);
+  }
+  assert.deepEqual(authorized, []);
+});
+
+test("an unadvertised or mismatched capability snapshot cannot authorize delivery", async (t) => {
+  const { request, original, configPath, tracker, authorize } =
+    await fixture(t);
+  await assert.rejects(
+    () =>
+      prepareDelivery(
+        { ...request, capabilities: deliveryCapabilities("other-thread") },
+        tracker,
+        authorize,
+      ),
+    /capabilities/,
   );
   assert.equal(await readFile(configPath, "utf8"), original);
 });
