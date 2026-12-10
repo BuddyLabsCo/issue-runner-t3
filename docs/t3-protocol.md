@@ -147,6 +147,8 @@ sequenceDiagram
 
 ### Handle uncertain create/send requests
 
-The Adapter uses a unique `clientRequestId` for each launch attempt and includes it in failure diagnostics. For submission, it uses Core's `messageId` as the T3 request key and tracks the returned native message and run IDs separately. A missing or invalid receipt fails the operation without automatic replay.
+For Worker launches, the Adapter uses a unique `clientRequestId` for each attempt and includes it in failure diagnostics. For Worker submissions, it uses Core's `messageId` as the T3 request key and tracks the returned native message and run IDs separately. A missing or invalid Worker receipt fails the operation without automatic replay.
+
+Each Supervisor wake uses its own `clientRequestId`. For these wakes only, the Adapter retries a transient connection failure, timeout or temporary server outage once using the same `clientRequestId`, target and message. Replay requires the same saved access token and authorization scope. Permanent rejections and invalid returned receipts do not trigger replay. A receipt acknowledges submission, not execution. The Adapter logs final notification failures in Runner's Terminal without interrupting Core.
 
 Core owns Assignment and Handoff verification, Pauses, recovery and stage Worktree cleanup. The Adapter retains unverified or busy Worker resources for Core and the Supervisor to reconcile. Disposing the Adapter does not archive Threads or delete Worktrees.

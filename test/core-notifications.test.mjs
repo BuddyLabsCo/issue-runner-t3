@@ -183,6 +183,68 @@ for (const [name, failure] of [
   });
 }
 
+test("an independent Supervisor wake is acknowledged while a failing retry is pending", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const retryStarted = Promise.withResolvers();
+  const releaseRetry = Promise.withResolvers();
+  const failedAttempts = [];
+  const independent = [];
+  const { adapter } = await fixture(t, async (args) => {
+    if (payload(args.message).pause.pauseId === pause.pause.pauseId) {
+      failedAttempts.push(args);
+      if (failedAttempts.length === 2) {
+        retryStarted.resolve();
+        await releaseRetry.promise;
+      }
+      return 503;
+    }
+    independent.push(args);
+    return receipt(args);
+  });
+  const supervisor = await adapter("supervisor-a");
+  const failedWake = supervisor.onCoreNotification(pause);
+  let nextWake;
+  try {
+    assert.equal(
+      await Promise.race([
+        retryStarted.promise.then(() => "retry started"),
+        failedWake.then(() => "failed wake settled"),
+      ]),
+      "retry started",
+    );
+
+    nextWake = supervisor.onCoreNotification(queued);
+    assert.equal(
+      await Promise.race([
+        nextWake.then(() => "independent wake acknowledged"),
+        failedWake.then(() => "failed wake settled"),
+      ]),
+      "independent wake acknowledged",
+    );
+    assert.equal(log.mock.callCount(), 0);
+    assert.equal(failedAttempts.length, 2);
+    assert.deepEqual(failedAttempts[0], failedAttempts[1]);
+    assert.equal(independent.length, 1);
+    assert.equal(independent[0].threadId, "supervisor-a");
+    assert.equal(independent[0].mode, "queue");
+    assert.notEqual(
+      independent[0].clientRequestId,
+      failedAttempts[0].clientRequestId,
+    );
+    assert.deepEqual(payload(independent[0].message), queued);
+  } finally {
+    releaseRetry.resolve();
+    await Promise.all([failedWake, nextWake]);
+  }
+
+  await supervisor.onCoreNotification(pause);
+  assert.equal(failedAttempts.length, 2);
+  assert.equal(log.mock.callCount(), 1);
+  const failure = log.mock.calls[0].arguments[0];
+  assert.ok(failure.includes(failedAttempts[0].clientRequestId));
+  assert.match(failure, /supervisor-a.*core-run.*failed/);
+});
+
 for (const [name, failure, attempts] of [
   ["persistent outage", 503, 2],
   ["authentication rejected", 401, 1],
@@ -196,7 +258,7 @@ for (const [name, failure, attempts] of [
     1,
   ],
 ]) {
-  test(`Supervisor wake logs ${name} without further replay or blocking later events`, async (t) => {
+  test(`Supervisor wake logs ${name} within the retry limit and accepts later events`, async (t) => {
     const log = t.mock.method(console, "error", () => {});
     const sent = [];
     const { adapter } = await fixture(t, (args) => {
