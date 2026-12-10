@@ -9,6 +9,8 @@ This map describes where code belongs. The [Core integration contract](https://g
 |-- src/
 |   |-- cli.ts                 # Executable and Core integration
 |   |-- adapter.ts             # Native T3 Platform Adapter
+|   |-- observer.ts            # Independent Recovery Thread observation
+|   |-- native-thread.ts       # Shared native Thread queries and validation
 |   |-- authorization.ts       # MCP transport and authorization checks
 |   |-- credentials.ts         # Endpoint and credential storage
 |   `-- oauth.ts               # Browser sign-in flow
@@ -27,8 +29,10 @@ This map describes where code belongs. The [Core integration contract](https://g
 
 | Owner | Responsibility |
 | --- | --- |
-| `src/cli.ts` | Handle T3 authorization commands. Delegate all other commands to Core's public `runCli`, including shared stdio MCP without a per-Run Adapter. |
+| `src/cli.ts` | Handle T3 authorization and Observer commands. Delegate all other commands to Core's public `runCli`, including shared stdio MCP without a per-Run Adapter. |
 | `src/adapter.ts` | Implement Core's Platform Adapter contract. Own Session handles, Project and Thread identity, start/resume mapping, message delivery and archival. Initialize T3 authorization and native context only for a Run. |
+| `src/observer.ts` | Poll one Recovery Thread independently of Runner and notify its Supervisor. |
+| `src/native-thread.ts` | Share Thread identity, readiness, queue queries and receipt validation between the Adapter and Observer. |
 | `src/authorization.ts` | Connect to the MCP endpoint, make authenticated tool calls, validate authorization and handle cancellation, timeouts and rejections. |
 | `src/credentials.ts` | Normalize endpoint URLs, store credentials privately per endpoint, and enforce token expiry and granted scope. |
 | `src/oauth.ts` | Implement OAuth client registration, PKCE, browser authorization, loopback callback and token exchange. Pass the resulting credential to the credential store. |

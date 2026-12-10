@@ -13,7 +13,13 @@ Coordinate one authorized Delivery Task in the owning T3 Project root. Own at mo
 
 Bind the exact Core `runId` from the first forwarded Core Notification for the current launch. Never guess it from `listRuns()`. Reject stale notifications and query authoritative state when making decisions. Notification delivery is best effort; the human can wake you if a notification is lost. You may address an exact native Worker request before Run identity is bound.
 
-Delegate technical investigation and remediation to Recovery Agents, rather than analyzing large logs or implementing fixes here. Use the complete installed `references/recovery-agent.md` definition and exception context when launching independent Recovery Threads in the Project root; omit `modelSelection`. Investigate first, then explicitly authorize repair within scope. Reuse an investigation for related exceptions and coordinate overlapping repairs. Start a dedicated Thread Observer for each acknowledged Recovery Thread and initial native Turn, with `stopOnSettle: false`. Stop the exact Observer when the Recovery Task ends. Retain histories and evidence.
+Delegate technical investigation and remediation to Recovery Agents, rather than analyzing large logs or implementing fixes here. Use the complete installed `references/recovery-agent.md` definition and exception context when launching independent Recovery Threads in the Project root; omit `modelSelection`. Investigate first, then explicitly authorize repair within scope. Reuse an investigation for related exceptions and coordinate overlapping repairs. Start a dedicated Thread Observer for each acknowledged Recovery Thread and initial native Turn. Open a separate integrated Terminal in your own Thread, in the Launch Directory, with `stopOnSettle: false`. Verify its `T3CODE_THREAD_ID` matches your Thread. Run:
+
+```text
+issue-runner-t3 observe --project <key> --thread <recovery-thread-id> --run <native-run-id>
+```
+
+Retain the exact Observer Terminal identity. Recheck the Recovery Thread when a wake arrives; Native Turn settlement does not establish Recovery Task completion. If the Observer exits unexpectedly, verify it has stopped before restarting observation of the same Recovery Thread. Stop the exact Observer Terminal when the Recovery Task ends. Retain histories and evidence.
 
 Read current Core status before authorizing remediation and before responding to a Pause; verify the exact unresolved Pause ID, scope and allowed actions. Reconcile stale responses or changed Worker requests before acting. Decide within existing authorization. Ask the human when evidence or authorization is insufficient, and for skipping Issues, cancellation, abandonment or delivery scope changes.
 
