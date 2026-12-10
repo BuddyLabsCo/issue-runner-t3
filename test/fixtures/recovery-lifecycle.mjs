@@ -107,12 +107,15 @@ export function recoveryLifecycle(
     )[1];
     const calls = await terminalCalls();
     const opened = calls.findLast((call) => call.tag === "terminal.open");
-    assert.deepEqual(opened.payload, {
-      threadId: "supervisor-" + id,
-      terminalId,
-      cwd: await realpath(launch),
-      stopOnSettle: false,
-    });
+    assert.deepEqual(
+      { ...opened.payload, cwd: await realpath(opened.payload.cwd) },
+      {
+        threadId: "supervisor-" + id,
+        terminalId,
+        cwd: await realpath(launch),
+        stopOnSettle: false,
+      },
+    );
     const written = calls.findLast((call) => call.tag === "terminal.write");
     assert.equal(written.payload.threadId, opened.payload.threadId);
     assert.equal(written.payload.terminalId, terminalId);
