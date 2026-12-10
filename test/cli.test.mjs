@@ -693,14 +693,6 @@ test("Adapter rejects uncertain Worker receipts without replay", async () => {
           { id: "speed", value: "fast" },
         ],
       });
-      if (mode === "wrong-project")
-        return { threadId: "task", projectId: "wrong", runId: null };
-      if (mode === "malformed-thread")
-        return {
-          threadId: "task\n\u001b[31m",
-          projectId: "wrong",
-          runId: null,
-        };
       if (mode === "credential-thread")
         return { threadId: server.token, projectId: "wrong", runId: null };
       if (mode === "lost-launch") return undefined;
@@ -720,6 +712,8 @@ test("Adapter rejects uncertain Worker receipts without replay", async () => {
         modelSelection: selection,
       };
       const overrides = {
+        "wrong-project": { projectId: "wrong" },
+        "malformed-thread": { threadId: "task\n\u001b[31m" },
         "launch-missing-model": { modelSelection: undefined },
         "launch-missing-status": { status: undefined },
         "launch-running-status": { status: "running" },
@@ -850,6 +844,8 @@ test("Adapter rejects uncertain Worker receipts without replay", async () => {
       });
       assert.equal(result.code, 0, result.output);
       assert.equal(launches, scenario === "foreign-cwd" ? 0 : 1);
+      if (["wrong-project", "malformed-thread"].includes(scenario))
+        assert.equal(workerReads, 0);
       if (scenario.startsWith("launch-")) {
         assert.equal(workerReads, 0);
         assert.ok(result.output.includes(launchKey), result.output);
@@ -871,6 +867,109 @@ test("Adapter rejects uncertain Worker receipts without replay", async () => {
           ? 1
           : 0,
       );
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("Adapter accepts only the exact legacy ultracode normalization", async () => {
+  const { cli, launch } = await cliFixture();
+  const instanceId = "claude-instance";
+  const model = "claude-opus-4-7";
+  const command = `t3 start --provider ${instanceId} --model ${model} --option effort=ultracode`;
+  let options, launches, workerReads, sends, launchKey;
+  const server = await adapterProject(launch, (name, args) => {
+    if (name === "t3_thread_read") {
+      if (args.threadId === "launcher")
+        return { thread: { threadId: "launcher", projectId: "project" } };
+      assert.equal(args.threadId, "task");
+      workerReads++;
+      return {
+        thread: {
+          threadId: "task",
+          projectId: "project",
+          worktreePath: launch,
+          activeRunId: null,
+          status: "idle",
+          archived: false,
+          parentThreadId: null,
+          title: "test",
+          providerInstanceId: instanceId,
+          model,
+        },
+      };
+    }
+    if (name === "t3_thread_launch") {
+      launches++;
+      launchKey = args.clientRequestId;
+      assert.deepEqual(args.modelSelection, {
+        instanceId,
+        model,
+        options: [{ id: "effort", value: "ultracode" }],
+      });
+      return {
+        threadId: "task",
+        projectId: "project",
+        runId: null,
+        status: null,
+        modelSelection: { instanceId, model, options },
+      };
+    }
+    if (name === "t3_thread_send") {
+      sends++;
+      assert.equal(args.threadId, "task");
+      assert.equal(args.clientRequestId, "core-message");
+      return {
+        threadId: "task",
+        messageId: "message",
+        runId: "run",
+        delivery: "queued",
+        status: "queued",
+      };
+    }
+    assert.fail(`Unexpected T3 tool ${name}`);
+  });
+  try {
+    assert.equal(
+      (await cli(["auth", "login", server.endpoint], { approve })).code,
+      0,
+    );
+    for (const [scenario, returned] of [
+      [
+        "valid-legacy-array",
+        [
+          { id: "effort", value: "xhigh" },
+          { id: "ultracode", value: true },
+        ],
+      ],
+      ["valid-legacy-map", { effort: "xhigh", ultracode: true }],
+      ["valid-legacy-original", { effort: "ultracode" }],
+      ["launch-legacy-wrong-toggle", { effort: "xhigh", ultracode: false }],
+      ["launch-legacy-missing-toggle", { effort: "xhigh" }],
+      ["launch-legacy-wrong-effort", { effort: "high", ultracode: true }],
+      [
+        "launch-legacy-extra-option",
+        { effort: "xhigh", ultracode: true, unrelated: "changed" },
+      ],
+    ]) {
+      options = returned;
+      launches = workerReads = sends = 0;
+      const result = await cli([server.endpoint, scenario, command], {
+        entry: fileURLToPath(
+          new URL("./fixtures/receipt-check.mjs", import.meta.url),
+        ),
+      });
+      assert.equal(result.code, 0, result.output);
+      assert.equal(launches, 1);
+      if (scenario.startsWith("valid-")) {
+        assert.equal(workerReads, 2);
+        assert.equal(sends, 1);
+      } else {
+        assert.equal(workerReads, 0);
+        assert.equal(sends, 0);
+        assert.ok(result.output.includes(launchKey), result.output);
+      }
     }
   } finally {
     await server.close();

@@ -1,20 +1,27 @@
 import assert from "node:assert/strict";
 import { createPlatformAdapter } from "../../dist/adapter.js";
 
-const [endpoint, scenario] = process.argv.slice(2);
+const [
+  endpoint,
+  scenario,
+  command = "t3 start --provider codex --model test --option effort=high --option speed=fast",
+] = process.argv.slice(2);
 const adapter = await createPlatformAdapter({ mcpUrl: endpoint });
 const start = () =>
   adapter.startSession({
-    command:
-      "t3 start --provider codex --model test --option effort=high --option speed=fast",
+    command,
     cwd: process.cwd(),
     label: "test",
     signal: new AbortController().signal,
   });
 if (scenario === "wrong-project") {
-  await assert.rejects(start(), /unverified threadId: "task"/);
+  await assert.rejects(
+    start(),
+    /unverified threadId: "task".*acknowledge an idle Worker Thread launch/,
+  );
 } else if (scenario === "malformed-thread") {
   await assert.rejects(start(), (error) => {
+    assert.match(error.message, /acknowledge an idle Worker Thread launch/);
     assert.ok(
       error.message.includes('unverified threadId: "task\\n\\u001b[31m"'),
     );

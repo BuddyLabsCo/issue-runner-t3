@@ -74,9 +74,31 @@ function matchesModelSelection(
     received.model !== expected.model
   )
     return false;
-  // T3's wire contract permits both the selection array and a legacy option map.
   const options = "options" in received ? received.options : undefined;
   const requested = expected.options ?? [];
+  if (matchesModelOptions(options, requested)) return true;
+  if (
+    !requested.some(({ id, value }) => id === "effort" && value === "ultracode")
+  )
+    return false;
+
+  // T3 migrates legacy ultracode effort to xhigh and a separate boolean toggle
+  // when the provider offers that toggle. All other requested options must match.
+  const normalized: Array<{ id: string; value: string | boolean }> =
+    requested.map(({ id, value }) => ({
+      id,
+      value: id === "effort" ? "xhigh" : value,
+    }));
+  if (!requested.some(({ id }) => id === "ultracode"))
+    normalized.push({ id: "ultracode", value: true });
+  return matchesModelOptions(options, normalized);
+}
+
+function matchesModelOptions(
+  options: unknown,
+  requested: ReadonlyArray<{ id: string; value: string | boolean }>,
+) {
+  // T3's wire contract permits both the selection array and a legacy option map.
   if (options == null) return requested.length === 0;
   if (Array.isArray(options))
     return (
