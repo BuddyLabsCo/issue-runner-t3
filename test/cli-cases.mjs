@@ -337,6 +337,88 @@ test("installed Runner includes its discoverable companion skill", async () => {
   );
 });
 
+test("installed Skill prepares an independent Recovery Thread with its full role and exception context", async () => {
+  const { home, launch, cli } = await cliFixture();
+  const { checkout } = await gitFixture(home, launch);
+  execFileSync(
+    "git",
+    ["remote", "set-url", "origin", "https://github.com/fixture/demo.git"],
+    { cwd: checkout },
+  );
+  const request = {
+    project: { id: "project", workspaceRoot: checkout },
+    thread: {
+      threadId: "supervisor",
+      projectId: "project",
+      parentThreadId: null,
+      worktreePath: null,
+      runtimeMode: "full-access",
+    },
+    capabilities: {
+      ...deliveryCapabilities("supervisor"),
+      inheritedProviderInstanceId: "fixture",
+    },
+    exception: "Worker Handoff missing after Native Turn settlement",
+    resourcePaths: [join(launch, "missing-handoff.json"), checkout],
+  };
+  const prepare = (input) =>
+    runSkillHelper(cli, packageRoot, "prepare-recovery.mjs", input);
+  const result = await prepare(request);
+  assert.equal(result.code, 0, result.output);
+  const args = JSON.parse(result.output);
+  assert.deepEqual(args.workspaceStrategy, { type: "root" });
+  assert.equal(args.projectId, "project");
+  assert.equal(args.runtimeMode, "full-access");
+  assert.equal(args.interactionMode, "default");
+  assert.ok(args.clientRequestId);
+  assert.ok(!Object.hasOwn(args, "modelSelection"));
+  assert.ok(!Object.hasOwn(args, "delegatedFrom"));
+  const references = join(
+    packageRoot,
+    "skills",
+    "issue-runner-t3",
+    "references",
+  );
+  const rolePath = join(references, "recovery-agent.md");
+  const role = await readFile(rolePath, "utf8");
+  assert.ok(args.message.startsWith(role));
+  assert.match(role, /Core MCP read-only/);
+  assert.match(
+    role,
+    /wait for explicit Supervisor authorization before making remediation changes/,
+  );
+  assert.match(role, /same Recovery Thread/);
+  assert.match(
+    role,
+    /Supervisor decides whether the Recovery Task is complete/,
+  );
+  assert.match(role, /Never ask the human directly/);
+  const context = JSON.parse(args.message.match(/```json\n([\s\S]*?)\n```/)[1]);
+  assert.equal(context.supervisorThreadId, "supervisor");
+  assert.equal(context.projectId, "project");
+  assert.equal(await realpath(context.checkout), await realpath(checkout));
+  assert.equal(context.exception, request.exception);
+  assert.deepEqual(context.resourcePaths, request.resourcePaths);
+  assert.equal(await readFile(context.roleDefinitionPath, "utf8"), role);
+  assert.equal(
+    (await readFile(join(references, "recovery-resume.md"), "utf8")).trim(),
+    "Resume as Recovery Agent. Review your role instructions if needed.",
+  );
+  for (const invalid of [
+    { thread: { ...request.thread, runtimeMode: "auto" } },
+    { thread: { ...request.thread, parentThreadId: "other" } },
+    { thread: { ...request.thread, worktreePath: checkout } },
+    { capabilities: { ...request.capabilities, parentThreadId: "other" } },
+    { capabilities: { ...request.capabilities, providers: [] } },
+    { project: { ...request.project, id: "other" } },
+    { exception: "" },
+    { resourcePaths: ["relative"] },
+  ]) {
+    const refused = await prepare({ ...request, ...invalid });
+    assert.notEqual(refused.code, 0, refused.output);
+  }
+});
+
 test("installed Skill validates Core configuration and effective endpoint before preparing the native Supervisor", async (t) => {
   const { home, launch, cli } = await cliFixture();
   const { checkout } = await gitFixture(home, launch);

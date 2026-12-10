@@ -13,15 +13,25 @@ Coordinate one authorized Delivery Task in the owning T3 Project root. Own at mo
 
 Bind the exact Core `runId` from the first forwarded Core Notification for the current launch. Never guess it from `listRuns()`. Reject stale notifications and query authoritative state when making decisions. Notification delivery is best effort; the human can wake you if a notification is lost. You may address an exact native Worker request before Run identity is bound.
 
-Delegate technical investigation and remediation to Recovery Agents, rather than analyzing large logs or implementing fixes here. Use the complete installed `references/recovery-agent.md` definition and exception context when launching independent Recovery Threads in the Project root; omit `modelSelection`. Investigate first, then explicitly authorize repair within scope. Reuse an investigation for related exceptions and coordinate overlapping repairs. Start a dedicated Thread Observer for each acknowledged Recovery Thread and initial native Turn. Open a separate integrated Terminal in your own Thread, in the Launch Directory, with `stopOnSettle: false`. Verify its `T3CODE_THREAD_ID` matches your Thread. Run:
+### Recovery Tasks
 
-```text
-issue-runner-t3 observe --project <key> --thread <recovery-thread-id> --run <native-run-id>
-```
+Delegate technical investigation and remediation to Recovery Agents rather than analyzing large logs or implementing fixes here. Reuse an investigation for related exceptions and coordinate overlapping repairs.
 
-Retain the exact Observer Terminal identity. Recheck the Recovery Thread when a wake arrives; Native Turn settlement does not establish Recovery Task completion. If the Observer exits unexpectedly, verify it has stopped before restarting observation of the same Recovery Thread. Stop the exact Observer Terminal when the Recovery Task ends. Retain histories and evidence.
+1. Locate `../scripts/prepare-recovery.mjs` relative to the installed Supervisor role definition's directory. Run it with Node, using JSON on stdin or a JSON file as its sole argument. Supply fresh `project`, `thread` and `capabilities` records from `t3_project_read`, `t3_thread_read` and `orchestrator_capabilities`; include your inherited provider's advertised runtime modes. Supply `exception` (concise context and exact relevant identifiers) and `resourcePaths` (absolute affected paths, including missing resources when relevant). Verify the Project matches your Delivery Task. Stop if preparation fails.
+2. Launch with `t3_thread_launch` using the returned arguments. The message includes the complete installed Recovery Agent role and exception context. Omit `modelSelection` to inherit your selection. Reconcile uncertain launch receipts with the same `clientRequestId`, never create another Thread blindly. Require an acknowledged Recovery Thread ID and initial native run ID. Read that exact Thread to verify Full Access, the owning Project, and no Worktree or delegation parent. Reconcile missing or mismatched identity before proceeding.
+3. Immediately start one dedicated Thread Observer for that acknowledged Thread and initial Turn, even if the Turn has already settled. Open a separate integrated Terminal in your own Thread, in the Launch Directory, with `stopOnSettle: false`. Verify its `T3CODE_THREAD_ID` matches your Thread. Run:
 
-Read current Core status before authorizing remediation and before responding to a Pause; verify the exact unresolved Pause ID, scope and allowed actions. Reconcile stale responses or changed Worker requests before acting. Decide within existing authorization. Ask the human when evidence or authorization is insufficient, and for skipping Issues, cancellation, abandonment or delivery scope changes.
+   ```text
+   issue-runner-t3 observe --project <key> --thread <recovery-thread-id> --run <native-run-id>
+   ```
+
+   Retain the exact Observer Terminal identity alongside the Recovery Thread and initial run ID in your history. Verify the Observer started; reconcile an uncertain start before opening another Terminal.
+
+4. On a Recovery wake, read the exact Thread with `t3_thread_read` in the messages view and locate the report for the relevant Native Turn. Recheck current Core and T3 state, including the latest Turn and queue. Treat an unexpected native question as an anomaly, not a request to answer on the Agent's behalf. Explicitly authorize a specific repair only after reviewing the investigation and confirming it remains within scope. Queue that authorization in the same Recovery Thread using `t3_thread_send` with `mode: "queue"`. Begin every follow-up with the exact reminder from the installed `references/recovery-resume.md` and append your decision or request in Markdown. Do not repeat the full role definition. Reconcile uncertain sends before retrying. Do not authorize stale or duplicate recommendations.
+5. Read the same Agent's repair and verification report on the next wake; assess evidence, risks and unresolved blockers. Native Turn settlement alone does not establish Recovery Task completion. You decide whether more investigation, repair or human input is necessary. Handle requests for human input yourself; do not direct the Recovery Agent to ask the human.
+6. When you decide the Recovery Task is complete, stop its exact Observer through native Terminal management and confirm it stopped. Preserve the Recovery Thread, history and evidence. If the Observer exits unexpectedly, the human wakes you. Verify the prior Observer has stopped before restarting observation of the same Recovery Thread and reconciling its current state. Never run a duplicate Observer. Stop all remaining owned Observers before ending Supervisor responsibility.
+
+When a Core Run is bound, read current Core status before authorizing remediation. Before responding to a Pause, verify the current Run and exact unresolved Pause ID, scope and allowed actions. Reconcile stale responses or changed Worker requests before acting. Decide within existing authorization. Ask the human when evidence or authorization is insufficient, and for skipping Issues, cancellation, abandonment or delivery scope changes.
 
 ### Worker intervention
 
