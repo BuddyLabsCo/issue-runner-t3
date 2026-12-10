@@ -1,7 +1,25 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { writeFile, rename } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPlatformAdapter } from "../../dist/adapter.js";
+
+async function waitFor(predicate, description) {
+  const deadline = Date.now() + 15_000;
+  while (!predicate() && Date.now() < deadline) await delay(20);
+  assert.ok(predicate(), description);
+}
+
+async function phase(name) {
+  await writeFile("phase.tmp", name);
+  await rename("phase.tmp", "phase");
+}
+
+const observed = (name, view, count = 1) =>
+  waitFor(
+    () => existsSync(`${name}-${view}-${count}`),
+    `${name}: ${view} ${count}`,
+  );
 
 const adapter = await createPlatformAdapter({ mcpUrl: process.argv[2] });
 const controller = new AbortController();
@@ -14,53 +32,80 @@ const { handle } = await adapter.resumeSession({
 });
 const mode = process.argv[3];
 const events = [];
+await phase(mode ? "stop" : "stale");
 const unsubscribe = await adapter.subscribeSessionEvents(handle, (event) =>
   events.push(event.type),
 );
+const send = (id) =>
+  adapter.sendMessage(handle, {
+    messageId: id,
+    assignmentId: "assignment",
+    text: id,
+  });
+async function expectEvents(expected) {
+  await waitFor(() => events.length >= expected.length, expected.join(", "));
+  assert.deepEqual(events, expected);
+}
 try {
-  // Initial idle/stale interruption must not trigger Core recovery.
-  await delay(650);
-  assert.deepEqual(events, []);
-  const send = (id) =>
-    adapter.sendMessage(handle, {
-      messageId: id,
-      assignmentId: "assignment",
-      text: id,
-    });
   if (mode) {
-    if (mode === "unsubscribe") {
-      await unsubscribe();
-      await unsubscribe();
-    } else if (mode === "revoke") {
-      controller.abort();
-    } else if (mode === "dispose") {
-      await adapter.dispose();
-    } else {
-      await adapter.closeSession(handle);
-    }
+    await send("first");
+    await observed("stop", "in-flight");
+    if (mode === "close") await writeFile("explicit-close", "");
+    const stopping =
+      mode === "unsubscribe"
+        ? unsubscribe()
+        : mode === "revoke"
+          ? (controller.abort(), Promise.resolve())
+          : mode === "dispose"
+            ? adapter.dispose()
+            : adapter.closeSession(handle);
     await writeFile("observation-stopped", "");
+    await stopping;
+    if (mode === "unsubscribe") await unsubscribe();
     await assert.rejects(send("after-stop"));
     await delay(650);
     assert.deepEqual(events, []);
-    if (mode === "unsubscribe" || mode === "revoke")
+    if (mode === "unsubscribe" || mode === "revoke") {
+      await writeFile("explicit-close", "");
       await adapter.closeSession(handle);
-  } else {
-    await send("first");
-    async function expectEvents(expected) {
-      const deadline = Date.now() + 15_000;
-      while (events.length < expected.length && Date.now() < deadline)
-        await delay(25);
-      assert.deepEqual(events, expected);
     }
+  } else {
+    // Hold each condition for multiple complete polls, independently of read order.
+    async function blocked(name, views = []) {
+      await phase(name);
+      await observed(name, "activity", 2);
+      for (const view of views) await observed(name, view);
+      assert.deepEqual(events, [], name);
+    }
+    await observed("stale", "activity", 2);
+    assert.deepEqual(events, []);
+    await phase("queued");
+    await send("first");
+    await blocked("queued");
+    await blocked("unknown");
+    await blocked("query-error");
+    await blocked("auth-error");
+    await blocked("transport-error");
+    await blocked("pending");
+    await blocked("background");
+    await blocked("wait");
+    await blocked("queue", ["queue"]);
+    await blocked("race", ["queue", "messages"]);
+    await blocked("marker", ["queue", "messages"]);
+    await blocked("page-outage", ["queue", "messages", "older"]);
+    await phase("rollover");
     await expectEvents(["input_ready"]);
+    await observed("rollover", "older");
+    await phase("second");
     await send("second");
     await expectEvents(["input_ready", "input_ready"]);
+    await observed("second", "activity", 3);
+    assert.deepEqual(events, ["input_ready", "input_ready"]);
+    await phase("closure");
     await expectEvents(["input_ready", "input_ready", "session_closed"]);
     await unsubscribe();
     await unsubscribe();
     await assert.rejects(send("after-unsubscribe"));
-    await adapter.dispose();
-    await assert.rejects(send("after-dispose"));
   }
 } finally {
   await adapter.dispose();

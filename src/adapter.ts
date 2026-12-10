@@ -149,9 +149,9 @@ function isQuiescent(thread: Record<string, unknown>) {
   return (
     hasInactiveRunStatus(thread) &&
     thread.pendingRequestCount === 0 &&
-    (thread.blockedOnThreadWait === undefined ||
+    (thread.blockedOnThreadWait == null ||
       thread.blockedOnThreadWait === false) &&
-    (thread.pendingBackgroundTasks === undefined ||
+    (thread.pendingBackgroundTasks == null ||
       (Array.isArray(thread.pendingBackgroundTasks) &&
         thread.pendingBackgroundTasks.length === 0))
   );
@@ -191,6 +191,7 @@ async function readThreadSnapshot(
   projectId?: string,
   signal?: AbortSignal,
   view?: "activity" | "messages",
+  beforePosition?: number,
 ) {
   const result = await call(
     endpoint,
@@ -198,6 +199,7 @@ async function readThreadSnapshot(
     {
       threadId,
       ...(view ? { view, runLimit: 50, limit: 100, maxCharsPerItem: 200 } : {}),
+      ...(beforePosition !== undefined ? { beforePosition } : {}),
     },
     signal,
   );
@@ -422,7 +424,7 @@ interface OwnedSession {
   signal: AbortSignal;
   controller: AbortController;
   observation?: Promise<void>;
-  pendingRuns: Set<string>;
+  pendingRuns: Map<string, number | undefined>;
   messages: Map<
     string,
     { nativeMessageId: string; nativeRunId: string } | null
@@ -588,7 +590,7 @@ async function sendWorkerMessage(
       (receipt.delivery !== "started" && receipt.delivery !== "queued")
     )
       throw new Error("T3 did not acknowledge queued message delivery.");
-    session.pendingRuns.add(receipt.runId);
+    session.pendingRuns.set(receipt.runId, undefined);
     messages.set(message.messageId, {
       nativeMessageId: receipt.messageId,
       nativeRunId: receipt.runId,
@@ -603,14 +605,27 @@ async function sendWorkerMessage(
 
 type ThreadSnapshot = Awaited<ReturnType<typeof readThreadSnapshot>>;
 
-function settledRun(snapshot: ThreadSnapshot, pendingRuns: Set<string>) {
+function settledRun(
+  snapshot: ThreadSnapshot,
+  pendingRuns: OwnedSession["pendingRuns"],
+) {
   const { thread, recentRuns } = snapshot;
-  if (
-    !isQuiescent(thread) ||
-    !nativeId(thread.latestRunId) ||
-    !Array.isArray(recentRuns)
-  )
-    return;
+  if (!Array.isArray(recentRuns)) return;
+  // A terminal run can age out of the bounded projection while a later Turn
+  // is blocked. Keep exact positive evidence until readiness consumes it.
+  for (const id of pendingRuns.keys()) {
+    const run = recentRuns.find((candidate) => candidate?.runId === id);
+    if (run)
+      pendingRuns.set(
+        id,
+        isTerminalRun(run.status) &&
+          Number.isSafeInteger(run.ordinal) &&
+          run.ordinal > 0
+          ? run.ordinal
+          : undefined,
+      );
+  }
+  if (!isQuiescent(thread) || !nativeId(thread.latestRunId)) return;
   const latest = recentRuns.find((run) => run?.runId === thread.latestRunId);
   if (
     !latest ||
@@ -619,20 +634,16 @@ function settledRun(snapshot: ThreadSnapshot, pendingRuns: Set<string>) {
     latest.ordinal < 1
   )
     return;
-  for (const id of pendingRuns) {
-    const run = recentRuns.find((candidate) => candidate?.runId === id);
-    if (
-      !run ||
-      !isTerminalRun(run.status) ||
-      !Number.isSafeInteger(run.ordinal) ||
-      run.ordinal > latest.ordinal
-    )
-      return;
+  for (const ordinal of pendingRuns.values()) {
+    if (ordinal === undefined || ordinal > latest.ordinal) return;
   }
   return { id: thread.latestRunId, ordinal: latest.ordinal as number };
 }
 
-function hasExplicitBlocker(snapshot: ThreadSnapshot, runId: string) {
+function messageBlocker(
+  snapshot: ThreadSnapshot,
+  runId: string,
+): boolean | undefined {
   if (!Array.isArray(snapshot.items)) return true;
   const last = snapshot.items
     .filter(
@@ -653,15 +664,19 @@ function hasExplicitBlocker(snapshot: ThreadSnapshot, runId: string) {
     snapshot.items.some(
       (item) =>
         item?.sourceThreadId === snapshot.thread.threadId &&
+        item.visibility === "local" &&
         item.runId === runId &&
-        item.type === "user_message",
+        item.type === "user_message" &&
+        !item.subagentId,
     )
   )
     return false;
-  return (
-    snapshot.earlierPosition !== null &&
-    (snapshot.earlierPosition !== undefined || snapshot.hasMore !== false)
-  );
+  if (
+    snapshot.earlierPosition === null ||
+    (snapshot.earlierPosition === undefined && snapshot.hasMore === false)
+  )
+    return false;
+  return undefined;
 }
 
 async function readObservedThread(
@@ -669,6 +684,7 @@ async function readObservedThread(
   projectId: string,
   session: OwnedSession,
   view: "activity" | "messages",
+  beforePosition?: number,
 ) {
   const snapshot = await readThreadSnapshot(
     endpoint,
@@ -676,6 +692,7 @@ async function readObservedThread(
     projectId,
     session.signal,
     view,
+    beforePosition,
   );
   if (snapshot.thread.archived === true)
     throw new ThreadNotFoundError("Worker archived.");
@@ -708,20 +725,31 @@ async function confirmReadyTurn(
     "Worker queue is not empty.",
     signal,
   );
-  const second = await readObservedThread(
-    endpoint,
-    projectId,
-    session,
-    "messages",
-  );
-  if (second.thread.archived !== false || messages.size !== revision) return;
-  const confirmed = settledRun(second, pendingRuns);
-  if (
-    confirmed?.id === turn.id &&
-    confirmed.ordinal === turn.ordinal &&
-    !hasExplicitBlocker(second, turn.id)
-  )
-    return { ...turn, revision };
+  let beforePosition: number | undefined;
+  for (;;) {
+    const page = await readObservedThread(
+      endpoint,
+      projectId,
+      session,
+      "messages",
+      beforePosition,
+    );
+    if (page.thread.archived !== false || messages.size !== revision) return;
+    const confirmed = settledRun(page, pendingRuns);
+    if (confirmed?.id !== turn.id || confirmed.ordinal !== turn.ordinal) return;
+    const blocker = messageBlocker(page, turn.id);
+    if (blocker !== undefined)
+      return blocker ? undefined : { ...turn, revision };
+    const cursor = page.earlierPosition;
+    if (
+      typeof cursor !== "number" ||
+      !Number.isSafeInteger(cursor) ||
+      cursor < 0 ||
+      (beforePosition !== undefined && cursor >= beforePosition)
+    )
+      return;
+    beforePosition = cursor;
+  }
 }
 
 async function observeWorker(
@@ -789,7 +817,7 @@ function createOwnedSession(
     signal: AbortSignal.any([signal, controller.signal]),
     controller,
     messages: new Map(),
-    pendingRuns: new Set(),
+    pendingRuns: new Map(),
   };
 }
 
