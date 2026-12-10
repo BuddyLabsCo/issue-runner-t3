@@ -8,7 +8,13 @@ import {
   ErrorCode,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { loginCommand, requireCredential } from "./credentials.js";
+import {
+  loginCommand,
+  requireCredential,
+  type Credential,
+} from "./credentials.js";
+
+class TemporaryMcpError extends Error {}
 
 export async function callMcp(
   endpoint: string,
@@ -16,7 +22,49 @@ export async function callMcp(
   args: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
+  return authenticatedCall(
+    endpoint,
+    name,
+    args,
+    await requireCredential(endpoint),
+    signal,
+  );
+}
+
+// Only Supervisor notifications may replay an uncertain submission.
+export async function sendNotification(
+  endpoint: string,
+  args: Record<string, unknown>,
+) {
   const credential = await requireCredential(endpoint);
+  try {
+    return await authenticatedCall(
+      endpoint,
+      "t3_thread_send",
+      args,
+      credential,
+    );
+  } catch (error) {
+    if (!(error instanceof TemporaryMcpError)) throw error;
+    const current = await requireCredential(endpoint);
+    if (
+      current.accessToken !== credential.accessToken ||
+      current.scope !== credential.scope
+    )
+      throw new Error(
+        "T3 authorization changed; cannot replay Supervisor wake.",
+      );
+    return authenticatedCall(endpoint, "t3_thread_send", args, current);
+  }
+}
+
+async function authenticatedCall(
+  endpoint: string,
+  name: string,
+  args: Record<string, unknown>,
+  credential: Credential,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
   signal?.throwIfAborted();
   const timeout = AbortSignal.timeout(10_000);
   const deadline = signal ? AbortSignal.any([timeout, signal]) : timeout;
@@ -102,7 +150,29 @@ export async function callMcp(
         `MCP ${name} rejected by ${endpoint} (JSON-RPC ${error.code}).`,
       );
     }
-    throw new Error(
+    const temporary =
+      (error instanceof DOMException && error.name === "TimeoutError") ||
+      (error instanceof McpError && error.code === ErrorCode.RequestTimeout) ||
+      (error instanceof StreamableHTTPError &&
+        [408, 500, 502, 503, 504].includes(error.code ?? 0)) ||
+      (error instanceof TypeError &&
+        [
+          "ECONNRESET",
+          "ECONNREFUSED",
+          "ETIMEDOUT",
+          "EAI_AGAIN",
+          "EPIPE",
+          "ENETUNREACH",
+          "EHOSTUNREACH",
+          "UND_ERR_SOCKET",
+          "UND_ERR_CONNECT_TIMEOUT",
+          "UND_ERR_HEADERS_TIMEOUT",
+          "UND_ERR_BODY_TIMEOUT",
+        ].includes(
+          (error.cause as NodeJS.ErrnoException | undefined)?.code ?? "",
+        ));
+    const Failure = temporary ? TemporaryMcpError : Error;
+    throw new Failure(
       `Cannot complete an authenticated MCP ${name === "t3_project_list" ? "read" : name} at ${endpoint}${timeout.aborted ? ": timed out" : ""}. Check that T3 is running and reachable.`,
     );
   } finally {

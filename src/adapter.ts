@@ -1,18 +1,23 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative } from "node:path";
-import { parseArgs, promisify } from "node:util";
+import { isDeepStrictEqual, parseArgs, promisify } from "node:util";
 import {
   adapterContractVersion,
   type AgentMessage,
+  type CoreNotification,
   type PlatformAdapterConfig,
   type PlatformAdapter,
   type SessionOptions,
   type ResumeSessionOptions,
   type SessionHandle,
 } from "issue-runner-core/adapter";
-import { callMcp, checkAuthorization } from "./authorization.js";
+import {
+  callMcp,
+  checkAuthorization,
+  sendNotification,
+} from "./authorization.js";
 import { normalizeEndpoint } from "./credentials.js";
 
 export const contractVersion = adapterContractVersion;
@@ -475,6 +480,19 @@ async function launchWorker(
   }
 }
 
+function isQueuedReceipt(
+  receipt: Record<string, unknown>,
+  threadId: string,
+): receipt is Record<string, unknown> & { messageId: string; runId: string } {
+  return (
+    receipt.threadId === threadId &&
+    nativeId(receipt.messageId) &&
+    nativeId(receipt.runId) &&
+    isRunStatus(receipt.status) &&
+    (receipt.delivery === "started" || receipt.delivery === "queued")
+  );
+}
+
 async function sendWorkerMessage(
   endpoint: string,
   projectId: string,
@@ -508,13 +526,7 @@ async function sendWorkerMessage(
       },
       signal,
     );
-    if (
-      receipt.threadId !== threadId ||
-      !nativeId(receipt.messageId) ||
-      !nativeId(receipt.runId) ||
-      !isRunStatus(receipt.status) ||
-      (receipt.delivery !== "started" && receipt.delivery !== "queued")
-    )
+    if (!isQueuedReceipt(receipt, threadId))
       throw new Error("T3 did not acknowledge queued message delivery.");
     messages.set(message.messageId, {
       nativeMessageId: receipt.messageId,
@@ -526,6 +538,65 @@ async function sendWorkerMessage(
       { cause: error },
     );
   }
+}
+
+async function createCoreNotificationHandler(
+  endpoint: string,
+  launcherId: string,
+) {
+  const wakeTemplate = await readFile(
+    new URL(
+      "../skills/issue-runner-t3/references/supervisor-wake.md",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  let runId: string | undefined;
+  const notifications: CoreNotification[] = [];
+  return async (notification: CoreNotification) => {
+    runId ??= notification.runId;
+    if (notification.runId !== runId) {
+      console.error(
+        `Ignoring Core notification for another Run: ${notification.runId}.`,
+      );
+      return;
+    }
+    if (
+      notifications.some((seen) =>
+        notification.type === "pause" && seen.type === "pause"
+          ? notification.pause.pauseId === seen.pause.pauseId
+          : isDeepStrictEqual(seen, notification),
+      )
+    )
+      return;
+    notifications.push(structuredClone(notification));
+    if (
+      notification.type === "process" &&
+      notification.event === "batch_completed"
+    ) {
+      console.log(`Core batch completed: ${JSON.stringify(notification)}`);
+      return;
+    }
+    const clientRequestId = randomUUID();
+    try {
+      const receipt = await sendNotification(endpoint, {
+        threadId: launcherId,
+        mode: "queue",
+        clientRequestId,
+        message: wakeTemplate.replace("{{notification}}", () =>
+          JSON.stringify(notification, null, 2),
+        ),
+      });
+      if ("code" in receipt)
+        throw new Error(`t3_thread_send: ${receipt.message}`);
+      if (!isQueuedReceipt(receipt, launcherId))
+        throw new Error("T3 did not acknowledge queued Supervisor wake.");
+    } catch (error) {
+      console.error(
+        `Supervisor wake ${clientRequestId} to T3 Thread ${launcherId} for Core Run ${runId} failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  };
 }
 
 export async function createPlatformAdapter(
@@ -541,6 +612,10 @@ export async function createPlatformAdapter(
   const launcher = await readThread(endpoint, launcherId);
   const projectId = launcher.projectId;
   const projectRoot = await readProjectRoot(endpoint, projectId);
+  const onCoreNotification = await createCoreNotificationHandler(
+    endpoint,
+    launcherId,
+  );
   const sessions = new Map<SessionHandle, OwnedSession>();
   const closed = new WeakSet<SessionHandle>();
   function owned(handle: SessionHandle) {
@@ -558,6 +633,7 @@ export async function createPlatformAdapter(
     return { handle, nativeSessionReference: threadId };
   }
   return {
+    onCoreNotification,
     async startSession(options) {
       const cwd = await validateWorktree(endpoint, projectRoot, options);
       const threadId = await launchWorker(
