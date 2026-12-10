@@ -224,6 +224,75 @@ test("installed Runner includes its discoverable companion skill", async () => {
   );
 });
 
+test("installed Skill prepares a native Supervisor launch with its full Markdown definition", async () => {
+  const { home, launch } = await cliFixture();
+  const { checkout } = await gitFixture(home, launch);
+  execFileSync(
+    "git",
+    ["remote", "set-url", "origin", "https://github.com/fixture/demo.git"],
+    { cwd: checkout },
+  );
+  const project = join(launch, "demo");
+  await mkdir(join(project, "prompts"), { recursive: true });
+  const profile = {
+    start: "t3 start --provider fixture --model current",
+    resume: "t3 resume {sessionref}",
+  };
+  const configuration = stringify({
+    repository: "fixture/demo",
+    checkout,
+    issueList: [7],
+    agents: Object.fromEntries(
+      [
+        "implement",
+        "review",
+        "ciRepair",
+        "conflictRepair",
+        "documentation",
+      ].map((role) => [role, profile]),
+    ),
+  });
+  await writeFile(join(project, "config.yaml"), configuration);
+  for (const role of ["implement", "review", "documentation"])
+    await writeFile(join(project, "prompts", `${role}.md`), role);
+  const skill = join(packageRoot, "skills", "issue-runner-t3");
+  const request = {
+    project: { id: "project", workspaceRoot: checkout },
+    thread: {
+      threadId: "invoker",
+      projectId: "project",
+      runtimeMode: "full-access",
+      worktreePath: null,
+    },
+    launchDirectory: launch,
+    selection: { kind: "document" },
+  };
+  const args = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [join(skill, "scripts", "prepare-delivery.mjs")],
+      { input: JSON.stringify(request), encoding: "utf8" },
+    ),
+  );
+  assert.deepEqual(args.workspaceStrategy, { type: "root" });
+  assert.ok(!Object.hasOwn(args, "modelSelection"));
+  const role = await readFile(
+    join(skill, "references", "supervisor.md"),
+    "utf8",
+  );
+  assert.ok(args.message.startsWith(role));
+  assert.match(role, /stopOnSettle: false/);
+  assert.match(role, /T3CODE_THREAD_ID/);
+  assert.match(role, /exact Terminal for five seconds/);
+  assert.match(role, /end the Native Turn and wait for events/);
+  assert.ok(args.message.includes(configuration));
+  assert.match(args.message, /issue-runner-t3 run --project=demo --document/);
+  assert.equal(
+    await readFile(join(project, "config.yaml"), "utf8"),
+    configuration,
+  );
+});
+
 test("run refuses missing or blank launcher thread before authorization", async () => {
   const { cli } = await cliFixture();
   for (const id of [undefined, "", "   "]) {

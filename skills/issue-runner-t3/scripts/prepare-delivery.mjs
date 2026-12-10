@@ -1,0 +1,319 @@
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { isMap, parseDocument } from "yaml";
+
+const positiveIssue = (number) => Number.isSafeInteger(number) && number > 0;
+
+function select({ kind, issue, issues, parent, noAutoMerge = false }) {
+  const list =
+    Array.isArray(issues) &&
+    issues.length > 0 &&
+    issues.every(positiveIssue) &&
+    new Set(issues).size === issues.length;
+  if (
+    typeof noAutoMerge !== "boolean" ||
+    (noAutoMerge && !["issue", "document"].includes(kind))
+  )
+    throw new Error(
+      "--no-auto-merge requires a numbered --issue or --document.",
+    );
+  const forms = {
+    issue: () =>
+      positiveIssue(issue) &&
+      issues === undefined &&
+      parent === undefined && {
+        args: ["--issue", String(issue)],
+        numbers: [issue],
+      },
+    issues: () =>
+      list &&
+      issue === undefined &&
+      parent === undefined && {
+        args: ["--issue"],
+        numbers: issues,
+        issueList: issues,
+      },
+    parent: () =>
+      positiveIssue(parent) &&
+      issue === undefined &&
+      issues === undefined && {
+        args: ["--parent", String(parent)],
+        numbers: [parent],
+        issueList: [],
+      },
+    children: () =>
+      positiveIssue(parent) &&
+      list &&
+      issue === undefined &&
+      !issues.includes(parent) && {
+        args: ["--parent", String(parent)],
+        numbers: [parent, ...issues],
+        issueList: issues,
+        parent,
+      },
+    document: () =>
+      issue === undefined &&
+      issues === undefined &&
+      parent === undefined && { args: ["--document"], numbers: [] },
+  };
+  const selected = Object.hasOwn(forms, kind) && forms[kind]();
+  if (!selected) throw new Error("Invalid Delivery Task selection.");
+  if (noAutoMerge) selected.args.push("--no-auto-merge");
+  return selected;
+}
+
+function git(cwd, ...args) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function projectIdentity(project, thread) {
+  if (
+    !project?.id ||
+    !thread?.threadId ||
+    thread.projectId !== project.id ||
+    thread.runtimeMode !== "full-access"
+  )
+    throw new Error(
+      "Verify the invoking Thread, owning Project and Full Access mode.",
+    );
+  if (!isAbsolute(project.workspaceRoot))
+    throw new Error("Project root must be absolute.");
+  const checkout = realpathSync(project.workspaceRoot);
+  if (realpathSync(git(checkout, "rev-parse", "--show-toplevel")) !== checkout)
+    throw new Error("Project root is not the checkout root.");
+  if (thread.worktreePath) {
+    const worktree = realpathSync(thread.worktreePath);
+    if (
+      realpathSync(git(worktree, "rev-parse", "--show-toplevel")) !==
+        worktree ||
+      realpathSync(
+        git(
+          worktree,
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-common-dir",
+        ),
+      ) !==
+        realpathSync(
+          git(
+            checkout,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+          ),
+        )
+    )
+      throw new Error(
+        "Invoking Worktree does not belong to the Project checkout.",
+      );
+  }
+  const remote = git(checkout, "remote", "get-url", "origin");
+  // Accept GitHub HTTPS, ssh:// and SCP-style SSH remotes; never emit credentials.
+  const normalized = remote.replace(
+    /^git@github\.com:/i,
+    "ssh://git@github.com/",
+  );
+  let url;
+  try {
+    url = new URL(normalized);
+  } catch {
+    throw new Error("Project origin must identify a GitHub repository.");
+  }
+  const repository = url.pathname.replace(/^\//, "").replace(/\.git$/i, "");
+  if (
+    url.hostname.toLowerCase() !== "github.com" ||
+    !["https:", "ssh:"].includes(url.protocol) ||
+    !/^[\w.-]+\/[\w.-]+$/.test(repository)
+  )
+    throw new Error("Project origin must identify a GitHub repository.");
+  const projectKey = repository.split("/")[1];
+  if ([".", ".."].includes(projectKey)) throw new Error("Invalid Project key.");
+  return { checkout, repository, projectKey };
+}
+
+function configDocument(source, checkout, repository) {
+  const document = parseDocument(source);
+  if (document.errors.length || !isMap(document.contents))
+    throw new Error("Invalid Project config.yaml.");
+  const config = document.toJS();
+  if (
+    typeof config.repository !== "string" ||
+    config.repository.toLowerCase() !== repository.toLowerCase() ||
+    typeof config.checkout !== "string" ||
+    !isAbsolute(config.checkout) ||
+    realpathSync(config.checkout) !== checkout
+  )
+    throw new Error(
+      "Project config.yaml does not match the owning repository and checkout.",
+    );
+  if (
+    config.issueList !== undefined &&
+    (!Array.isArray(config.issueList) ||
+      !config.issueList.every(positiveIssue) ||
+      new Set(config.issueList).size !== config.issueList.length)
+  )
+    throw new Error("Invalid Project issueList.");
+  return document;
+}
+
+function validateProfiles(config, selection) {
+  const roles = ["implement", "ciRepair", "conflictRepair"];
+  if (config.workflow?.review !== false || config.agents?.review !== undefined)
+    roles.push("review");
+  if (
+    selection.kind === "document" ||
+    config.workflow?.docMaintainTriggerLabel ||
+    config.agents?.documentation !== undefined
+  )
+    roles.push("documentation");
+  for (const role of roles) {
+    const profile = config.agents?.[role];
+    if (
+      typeof profile?.start !== "string" ||
+      !profile.start.trim() ||
+      typeof profile.resume !== "string" ||
+      !profile.resume.includes("{sessionref}")
+    )
+      throw new Error(`Invalid Worker profile: ${role}.`);
+  }
+}
+
+function readTracker(path, paginate) {
+  const args = ["api", "--hostname", "github.com", "--method", "GET", path];
+  if (paginate) args.push("--paginate", "--slurp");
+  return JSON.parse(
+    execFileSync("gh", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }),
+  );
+}
+
+// Prepare native launch arguments only. The calling AI owns the native Thread launch.
+export function prepareDelivery(request, tracker = readTracker) {
+  const {
+    project,
+    thread,
+    selection,
+    launchDirectory,
+    originalConfigYaml,
+    configYaml,
+  } = request;
+  const { checkout, repository, projectKey } = projectIdentity(project, thread);
+  const selected = select(selection);
+  if (!isAbsolute(launchDirectory))
+    throw new Error("Launch Directory must be absolute.");
+  const directory = realpathSync(launchDirectory);
+  const projectDirectory = join(directory, projectKey);
+  const configPath = join(projectDirectory, "config.yaml");
+  const original = readFileSync(configPath, "utf8");
+  const current = configDocument(original, checkout, repository);
+  if (configYaml !== undefined && originalConfigYaml !== original)
+    throw new Error(
+      "Project configuration changed since the draft was prepared.",
+    );
+  const effective =
+    configYaml === undefined
+      ? current
+      : configDocument(configYaml, checkout, repository);
+  validateProfiles(effective.toJS(), selection);
+  if (!isDeepStrictEqual(current.toJS().issueList, effective.toJS().issueList))
+    throw new Error(
+      "Select Issues through the Delivery Task selection, not the config draft.",
+    );
+  const prompts = ["implement", "review", "documentation"].map((role) =>
+    join(projectDirectory, "prompts", `${role}.md`),
+  );
+  for (const prompt of prompts)
+    if (!statSync(prompt).isFile())
+      throw new Error(`Missing User Prompt: ${prompt}`);
+
+  const issuesPath = `repos/${repository}/issues`;
+  const repositoryUrl =
+    `https://api.github.com/repos/${repository}`.toLowerCase();
+  const belongsToRepository = (issue) =>
+    issue?.repository_url?.toLowerCase() === repositoryUrl;
+  for (const number of selected.numbers) {
+    const issue = tracker(`${issuesPath}/${number}`, false);
+    if (
+      issue?.number !== number ||
+      issue.pull_request ||
+      !belongsToRepository(issue)
+    )
+      throw new Error(`Not an Issue in ${repository}: #${number}.`);
+  }
+  if (selected.parent !== undefined) {
+    const pages = tracker(`${issuesPath}/${selected.parent}/sub_issues`, true);
+    const children = new Set(
+      pages
+        .flat()
+        .filter(belongsToRepository)
+        .map((issue) => issue.number),
+    );
+    if (!selected.issueList.every((number) => children.has(number)))
+      throw new Error(
+        "Requested Issues are not children of the selected Parent.",
+      );
+  }
+  if (selected.issueList !== undefined)
+    effective.set("issueList", selected.issueList);
+  const effectiveYaml =
+    configYaml === undefined && selected.issueList === undefined
+      ? original
+      : effective.toString();
+  const command = `issue-runner-t3 run --project=${projectKey} ${selected.args.join(" ")}`;
+  const roleDefinitionPath = fileURLToPath(
+    new URL("../references/supervisor.md", import.meta.url),
+  );
+  const role = readFileSync(roleDefinitionPath, "utf8");
+  const template = readFileSync(
+    new URL("../references/delivery-task.md", import.meta.url),
+    "utf8",
+  );
+  const context = {
+    projectId: project.id,
+    checkout,
+    repository,
+    projectKey,
+    launchDirectory: directory,
+    configPath,
+    prompts,
+    roleDefinitionPath,
+    selection,
+    command,
+  };
+  const message = `${role}\n${template.replace(/\{\{(context|configuration)\}\}/g, (_, key) => (key === "context" ? JSON.stringify(context, null, 2) : effectiveYaml))}`;
+  if (readFileSync(configPath, "utf8") !== original)
+    throw new Error("Project configuration changed during preparation.");
+  if (effectiveYaml !== original) writeFileSync(configPath, effectiveYaml);
+  return {
+    projectId: project.id,
+    title: `Supervisor: ${repository} ${selected.args.join(" ")}`,
+    message,
+    workspaceStrategy: { type: "root" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    clientRequestId: randomUUID(),
+  };
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  try {
+    const request = JSON.parse(readFileSync(process.argv[2] ?? 0, "utf8"));
+    console.log(JSON.stringify(prepareDelivery(request), null, 2));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

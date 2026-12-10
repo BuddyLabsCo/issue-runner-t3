@@ -1,19 +1,19 @@
 ---
 name: issue-runner-t3
-description: Manage Issue Runner for the current T3 Code conversation. Use for $issue-runner-t3 setup (host checks and authorization), init (Project configuration and prompts), run (Issue selection and terminal launch), upgrade (package and Skill), or cleanup (remove Project files except configuration and prompts).
+description: Deliver authorized GitHub Issues or standalone documentation through Issue Runner in T3 Code. Invoke proactively for an authorized Delivery Task or explicitly with $issue-runner-t3 run. Also use for setup, init, upgrade, and cleanup.
 ---
 
 # Issue Runner for T3 Code
 
-Prepare the Runner host, initialize a Project, launch Runner, and clean up Project files from the current T3 conversation.
+Prepare the Runner host and Project, then launch an independent Supervisor for an authorized Delivery Task. Explicit and proactive run invocation follow the same workflow.
 
 ## Prepare project parameters (except upgrade)
 
 - `checkout`: absolute T3 project root, not the current Worktree. Resolve via `orchestrator_capabilities` (`parentThreadId`) → `t3_thread_read` (`thread.projectId`) → `t3_project_read` (`workspaceRoot`) and verify it is a Git checkout.
 - `repository`: GitHub `owner/repo` from `git remote get-url origin` in `checkout`; strip `.git` and redact credentials.
 - `projectKey`: repository name, e.g. `widget-api` for `acme/widget-api`.
-- `threadId` (`run` only): `parentThreadId` from `orchestrator_capabilities`.
-- `launchDirectory` (`init`, `run`, and `cleanup` only): absolute path to `~/.issue-runner-t3/runner`. Create it if missing for `init` or `run` only.
+- `threadId` (`run` only): `parentThreadId` from `orchestrator_capabilities`. Verify the returned Thread ID and Project ID, and retain the Thread and Project records for preparation.
+- `launchDirectory` (`init`, `run`, and `cleanup` only): absolute path to `~/.issue-runner-t3/runner`. Create it if missing for `init` only. A Run requires a preconfigured Project.
 - `mcpUrl` (`setup` and `init` only): the current T3 Server's [MCP URL](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#mcp-url). Ask the operator if it cannot be determined.
 - `agentStart` (`init` only): `t3 start --provider <instance-id> --model <model> [--option <id>=<value>]` from `orchestrator_capabilities` (`inheritedProviderInstanceId`, `inheritedModel`, `inheritedOptions`). Require `canRunChildTask: true` and advertised values. Omit `--option` if no reasoning option is selected; resolve ambiguous or invalid selections with the operator.
 
@@ -61,27 +61,23 @@ If a required parameter is missing, ambiguous, or invalid, resolve it before `in
 
 ## `$issue-runner-t3 run`
 
-Verify `<launchDirectory>/<projectKey>/config.yaml` matches `repository` and `checkout`. Stop on mismatch or missing config/prompts.
+1. Identify the authorized Delivery Task from the conversation. Require Full Access and a verified owning Project, even when invoked from a Worktree. Resolve ambiguity or a change to delivery scope with the human. Do not request a second approval for authorized delivery, config edits, or Supervisor launch.
+2. Inspect the Project config and User Prompts. Verify repository and checkout identity, the Core-native settings and defaults, and the effective T3 endpoint (`platformAdapter.mcpUrl`, default `http://127.0.0.1:3773/mcp`). Check outside-client authorization with `issue-runner-t3 auth status [mcp-url]`. Read the installed Core configuration template and applicable documentation; validate settings and all enabled Worker profiles against advertised T3 providers, models and options. Stop on missing prerequisites or unresolved mismatches.
+3. Decide which supported config settings to change within the authorized Delivery Task, including Worker profiles and workflow settings. Preserve unrelated settings, repository/checkout identity and User Prompts. Do not expand the authorized delivery scope through settings, selection, or merge flags. Prepare the revised YAML as a draft; the preparation helper writes it only after validation. Leave `issueList` to the selection below.
 
-Confirm the requested work. Use read-only tracker queries to verify Issues and Parent membership. Save the original `issueList` and update only that field:
+| Requested work | Selection JSON | `issueList` effect | Core selector |
+| --- | --- | --- | --- |
+| One Issue | `{"kind":"issue","issue":42}` | Preserve | `--issue 42` |
+| Multiple independent Issues | `{"kind":"issues","issues":[42,43]}` | Set list | `--issue` |
+| All eligible children | `{"kind":"parent","parent":42}` | Clear to `[]` | `--parent 42` |
+| Specific children | `{"kind":"children","parent":42,"issues":[43,44]}` | Set list | `--parent 42` |
+| Standalone documentation | `{"kind":"document"}` | Preserve | `--document` |
 
-| Requested work | `issueList` edit | Selector |
-| --- | --- | --- |
-| One Issue (#42) | None | `--issue 42` |
-| Multiple independent Issues | Replace with requested numbers | `--issue` |
-| All eligible children of Parent #42 | Clear to `[]` | `--parent 42` |
-| Specific children of Parent #42 | Replace with requested child numbers | `--parent 42` |
-| Standalone Documentation Maintenance | None | `--document` |
+Add `"noAutoMerge": true` to the selection only for a single numbered Issue or standalone documentation when manual PR review is authorized.
 
-If the operator requests manual PR review, add `--no-auto-merge` (only for a single numbered `--issue` or `--document`).
-
-Show the Runner command (`issue-runner-t3 run --project=<projectKey> <selector> [--no-auto-merge]`) and clickable absolute file links to `config.yaml` and the User Prompts used by this Run. After the operator approves, invoke the Skill's [terminal launcher](scripts/launch-terminal.mjs) with the shell-quoted parameters and selector:
-
-```text
-node <skill-directory>/scripts/launch-terminal.mjs <threadId> <launchDirectory> <projectKey> <selector> [--no-auto-merge]
-```
-
-The launcher opens a new terminal in the current thread at `launchDirectory` and submits the Runner command. If the launcher exits with code 0, ask the operator to open the terminal drawer to view Runner output. Otherwise, report the error. End the turn after the launcher returns.
+4. Run the installed package's [preparation helper](scripts/prepare-delivery.mjs) using Node. Locate the matching npm bundle under `npm root -g` (`issue-runner-agent-t3/skills/issue-runner-t3`), not a copied Skill directory without the package's dependencies. Supply a JSON file as the sole argument (or JSON on stdin). Include `project` from `t3_project_read`, `thread` from `t3_thread_read` (the nested Thread record), absolute `launchDirectory`, and `selection` from the table. If changing config settings, also include `originalConfigYaml` (the exact originally read text) and `configYaml` (the revised YAML text). The helper verifies the owning checkout and config, checks requested Issues and specific Parent membership with read-only GitHub queries, writes the effective config and returns native launch arguments. Core owns eligibility and execution. Stop on any failure; do not launch an unverified task. Remove any temporary request file after preparation.
+5. Review the returned effective configuration, command, and scope. Invoke native `t3_thread_launch` with the returned JSON arguments. It includes the complete installed [Supervisor role](references/supervisor.md), task context and effective configuration, `projectId` of the owning Project, `workspaceStrategy: {type: "root"}`, and Full Access. Omit `modelSelection` so the Supervisor inherits your selection. Do not use a subagent, create a Worktree, or launch Runner in this conversation. On an uncertain launch receipt, reconcile the exact request using its returned `clientRequestId` rather than creating another Supervisor.
+6. Verify the acknowledged Supervisor Thread belongs to the owning Project and has no Worktree. Report its native link, the selection and changed settings, and absolute links to the config and relevant User Prompts. Return to the original task without waiting for Runner or joining the Supervisor's Native Turn. The Supervisor handles its own Terminal launch and subsequent events.
 
 ## `$issue-runner-t3 cleanup`
 
