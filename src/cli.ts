@@ -40,7 +40,7 @@ async function main() {
     console.log(`\nT3 commands:
   auth login [mcp-url]       Approve access in your browser
   auth status [mcp-url]      Check saved authorization
-  observe --project <key> --thread <id> --run <id>
+  observe --project <key> --thread <id> --run <id> [--supervisor <id>]
                              Observe a Recovery Thread
 
 Options: --help, --version`);

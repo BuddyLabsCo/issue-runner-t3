@@ -33,10 +33,14 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | Interface | Parameters used | Purpose |
 | --- | --- | --- |
 | `t3 thread show` | Current thread ID | Verify local thread |
-| `t3 auth session issue` | `terminal:operate`, TTL 5m | Terminal session credential |
+| `t3 auth session issue` | `terminal:operate` (plus `terminal:read` for Observer operations), TTL 5m | Terminal session credential |
 | `POST /api/auth/websocket-ticket/rpc` | Bearer credential | WebSocket ticket |
-| `terminal.open` | `threadId`, new `terminalId`, `cwd`, `stopOnSettle: false` | Open Runner terminal |
-| `terminal.write` | `threadId`, `terminalId`, Runner command plus Enter | Start Runner |
+| `terminal.open` | `threadId`, new `terminalId`, `cwd`, `stopOnSettle: false` | Open Runner or Observer Terminal |
+| `terminal.write` | `threadId`, `terminalId`, command plus Enter or Ctrl-C | Start or interrupt the exact command |
+| `subscribeTerminalMetadata` | Empty payload; initial correlated stream snapshot | Check the exact Observer Terminal and subprocess without opening it |
+| `terminal.close` | `threadId`, exact `terminalId`, `deleteHistory: false` | Close an inactive Observer Terminal |
+
+The installed Terminal helper uses a stable Observer Terminal ID derived from the Recovery Thread. It refuses to open a second Terminal for the same Recovery Thread in the Supervisor. The Observer checks its containing Thread against the expected Supervisor ID before querying native state. For shutdown, the helper checks subprocess inactivity before closing and reconciles the exact Terminal against a fresh metadata snapshot. Missing or uncertain prior state does not prove termination.
 
 ## Interaction sequences
 
