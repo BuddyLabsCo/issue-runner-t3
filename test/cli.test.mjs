@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { openSync, closeSync, readFileSync } from "node:fs";
+import { openSync, closeSync, readFileSync, existsSync } from "node:fs";
 import {
   chmod,
   mkdtemp,
@@ -23,7 +23,7 @@ import { after, before, test } from "node:test";
 import { parse, stringify } from "yaml";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { substitute } from "./fixtures/mcp-substitute.mjs";
+import { substitute, unauthorized } from "./fixtures/mcp-substitute.mjs";
 import {
   configureDeliveryProject,
   deliveryCapabilities,
@@ -1113,13 +1113,16 @@ test("exact resume validates the saved thread before unarchive, rename or input"
     activeRunId: null,
     status: "completed",
     model: "original-model",
+    parentThreadId: null,
   };
   const history = ["Implementation context"];
   let thread,
     calls,
     afterQueueRead,
     queued = false,
-    renameDenied = false;
+    renameDenied = false,
+    interruptDenied = false,
+    interruptReceiptOverride;
   const server = await adapterProject(launch, (name, args) => {
     if (name === "t3_thread_read" && args.threadId === "launcher")
       return { thread: { threadId: "launcher", projectId: "project" } };
@@ -1150,6 +1153,18 @@ test("exact resume validates the saved thread before unarchive, rename or input"
             ]
           : [],
         nextCursor: null,
+      };
+    }
+    if (name === "t3_thread_interrupt") {
+      assert.equal(args.runId, thread.activeRunId);
+      assert.notEqual(args.stop, true);
+      if (interruptDenied)
+        return { code: "run_not_found", message: "Run not found" };
+      return {
+        threadId: args.threadId,
+        runId: args.runId,
+        status: "interrupt_requested",
+        ...interruptReceiptOverride,
       };
     }
     if (name === "t3_thread_organize") {
@@ -1197,10 +1212,10 @@ test("exact resume validates the saved thread before unarchive, rename or input"
       [null, "not found"],
       [{ threadId: "different" }, "identity"],
       [{ projectId: "different" }, "project"],
+      [{ parentThreadId: "parent" }, "top-level"],
       [{ worktreePath: null }, "worktree"],
       [{ worktreePath: "." }, "worktree"],
       [{ worktreePath: home }, "worktree"],
-      [{ activeRunId: "active" }, "finish or stop"],
       [{ status: "queued" }, "finish or stop"],
     ]) {
       thread = override && { ...original, ...override };
@@ -1213,15 +1228,55 @@ test("exact resume validates the saved thread before unarchive, rename or input"
     thread = { ...original };
     queued = true;
     calls = [];
-    const held = await resume("finish or stop");
+    const held = await resume();
     assert.equal(held.code, 0, held.output);
-    assert.deepEqual(calls, ["t3_thread_read", "t3_queue"]);
-    assert.deepEqual(history, ["Implementation context"]);
+    assert.equal(queued, true);
+    assert.ok(!calls.includes("t3_thread_interrupt"));
+    history.pop();
+    thread = {
+      ...original,
+      archived: false,
+      activeRunId: "active",
+      status: "running",
+    };
+    calls = [];
+    interruptDenied = true;
+    const denied = await resume("run not found");
+    assert.equal(denied.code, 0, denied.output);
+    assert.ok(calls.includes("t3_thread_interrupt"));
+    assert.ok(!calls.includes("t3_thread_send"));
+    interruptDenied = false;
+    for (const override of [
+      { runId: "wrong-run" },
+      { threadId: "wrong-thread" },
+      { status: "unknown" },
+    ]) {
+      interruptReceiptOverride = override;
+      calls = [];
+      const unknown = await resume("did not acknowledge interruption");
+      assert.equal(unknown.code, 0, unknown.output);
+      assert.ok(calls.includes("t3_thread_interrupt"));
+      assert.ok(!calls.includes("t3_thread_send"));
+    }
+    interruptReceiptOverride = undefined;
+    calls = [];
+    const active = await resume();
+    assert.equal(active.code, 0, active.output);
+    assert.equal(thread.activeRunId, "active");
+    assert.equal(queued, true);
+    assert.ok(
+      calls.indexOf("t3_thread_interrupt") < calls.indexOf("t3_thread_send"),
+    );
+    history.pop();
+    thread = { ...original, archived: false };
+    afterQueueRead = { activeRunId: "older-queued-run", status: "running" };
+    calls = [];
+    const racing = await resume();
+    assert.equal(racing.code, 0, racing.output);
+    assert.ok(!calls.includes("t3_thread_interrupt"));
+    assert.equal(thread.activeRunId, "older-queued-run");
+    history.pop();
     for (const [change, error] of [
-      [
-        { activeRunId: "older-queued-run", status: "running" },
-        "finish or stop",
-      ],
       [null, "not found"],
       [{ threadId: "different" }, "identity"],
       [{ projectId: "different" }, "project"],
@@ -1287,6 +1342,192 @@ test("exact resume validates the saved thread before unarchive, rename or input"
   }
 });
 
+for (const closure of ["missing", "archived"]) {
+  test(`Worker observation reconciles queued, blocked and changing Turns before ${closure} closure`, async () => {
+    const { cli, launch } = await cliFixture();
+    let sends = 0,
+      reads = 0,
+      queueReads = 0,
+      settledReads = 0,
+      interrupts = 0;
+    const server = await adapterProject(launch, (name, args) => {
+      if (name === "t3_thread_read" && args.threadId === "launcher")
+        return { thread: { threadId: "launcher", projectId: "project" } };
+      assert.equal(args.threadId, "worker");
+      if (name === "t3_thread_interrupt") {
+        assert.deepEqual(args, { threadId: "worker", runId: "old" });
+        interrupts++;
+        // Acknowledgement does not terminate the old Turn yet.
+        return {
+          threadId: "worker",
+          runId: "old",
+          status: "interrupt_requested",
+        };
+      }
+      if (name === "t3_thread_send") {
+        sends++;
+        if (sends === 2) assert.ok(settledReads >= 2);
+        assert.ok(sends <= 2);
+        reads = 0;
+        return {
+          threadId: "worker",
+          messageId: "message-" + sends,
+          runId: "run-" + sends,
+          delivery: "queued",
+          status: "queued",
+        };
+      }
+      if (name === "t3_queue") {
+        queueReads++;
+        return {
+          items:
+            sends === 1 && reads === 8 ? [{ queuedRunId: "unrelated" }] : [],
+          nextCursor: null,
+        };
+      }
+      if (name === "t3_thread_read") {
+        if (args.view) reads++;
+        if (sends === 1 && reads === 2)
+          return { code: "orchestration_error", message: "temporary" };
+        if (sends === 1 && reads === 3) return unauthorized;
+        if (sends === 1 && reads === 4) return undefined;
+        if (sends === 2 && reads > 5 && closure === "missing")
+          return { code: "thread_not_found", message: "missing" };
+        const latest =
+          sends === 0 || (sends === 1 && reads < 3) ? "old" : "run-" + sends;
+        const blocked = sends === 1 && reads === 5;
+        const raced = sends === 1 && reads === 10;
+        const marker = sends === 1 && reads >= 11 && reads < 13;
+        const run = (id, ordinal, status) => ({ runId: id, ordinal, status });
+        const status = raced || sends === 0 ? "running" : "failed";
+        if (sends === 1 && reads >= 13) settledReads++;
+        const runId = sends === 1 && reads >= 13 ? "followup" : latest;
+        return {
+          thread: {
+            threadId: "worker",
+            projectId: "project",
+            worktreePath: launch,
+            archived: sends === 2 && reads > 5 && closure === "archived",
+            title: "Worker",
+            parentThreadId: null,
+            activeRunId: raced || sends === 0 ? latest : null,
+            latestRunId: runId,
+            status,
+            pendingRequestCount: blocked ? 1 : 0,
+            blockedOnThreadWait: sends === 1 && reads === 7,
+            pendingBackgroundTasks:
+              sends === 1 && reads === 6 ? [{ taskId: "background" }] : [],
+          },
+          recentRuns: [
+            run("old", 1, sends === 0 ? "running" : "interrupted"),
+            ...(sends
+              ? [run("run-1", 2, latest === "old" ? "queued" : status)]
+              : []),
+            ...(sends === 2 ? [run("run-2", 4, status)] : []),
+            ...(runId === "followup" ? [run("followup", 3, "completed")] : []),
+          ],
+          items: marker
+            ? [
+                {
+                  sourceThreadId: "worker",
+                  visibility: "local",
+                  runId: latest,
+                  type: "assistant_message",
+                  text: "[action required] human input",
+                  position: 1,
+                },
+              ]
+            : [],
+          earlierPosition: null,
+          hasMore: false,
+        };
+      }
+      assert.fail("Unexpected tool " + name);
+    });
+    try {
+      assert.equal(
+        (await cli(["auth", "login", server.endpoint], { approve })).code,
+        0,
+      );
+      const result = await cli([server.endpoint], {
+        entry: fileURLToPath(
+          new URL("./fixtures/worker-observation-check.mjs", import.meta.url),
+        ),
+      });
+      assert.equal(result.code, 0, result.output);
+      assert.equal(sends, 2);
+      assert.equal(interrupts, 1);
+      assert.ok(queueReads >= 4);
+    } finally {
+      await server.close();
+    }
+  });
+}
+
+for (const mode of ["unsubscribe", "revoke", "dispose", "close"]) {
+  test(`Worker ${mode} stops observation and preserves the Thread unless explicitly closed`, async () => {
+    const { cli, launch } = await cliFixture();
+    let polls = 0,
+      archives = 0,
+      pollsAfterStop = 0;
+    const server = await adapterProject(launch, (name, args) => {
+      if (name === "t3_thread_read" && args.threadId === "launcher")
+        return { thread: { threadId: "launcher", projectId: "project" } };
+      assert.equal(args.threadId, "worker");
+      if (name === "t3_thread_read") {
+        if (args.view) {
+          polls++;
+          if (existsSync(join(launch, "observation-stopped"))) pollsAfterStop++;
+        }
+        return {
+          thread: {
+            threadId: "worker",
+            projectId: "project",
+            parentThreadId: null,
+            worktreePath: launch,
+            title: "Worker",
+            status: "idle",
+            activeRunId: null,
+            latestRunId: null,
+            archived: archives > 0,
+            pendingRequestCount: 0,
+            pendingBackgroundTasks: [],
+            blockedOnThreadWait: false,
+          },
+          recentRuns: [],
+          items: [],
+          earlierPosition: null,
+          hasMore: false,
+        };
+      }
+      if (name === "t3_queue") return { items: [], nextCursor: null };
+      if (name === "t3_thread_organize") {
+        assert.equal(args.action, "archive");
+        archives++;
+        return { sequence: 1 };
+      }
+      assert.fail("Unexpected tool " + name);
+    });
+    try {
+      assert.equal(
+        (await cli(["auth", "login", server.endpoint], { approve })).code,
+        0,
+      );
+      const result = await cli([server.endpoint, mode], {
+        entry: fileURLToPath(
+          new URL("./fixtures/worker-observation-check.mjs", import.meta.url),
+        ),
+      });
+      assert.equal(result.code, 0, result.output);
+      assert.ok(polls > 0);
+      assert.equal(pollsAfterStop, 0);
+      assert.equal(archives, mode === "dispose" ? 0 : 1);
+    } finally {
+      await server.close();
+    }
+  });
+}
+
 async function gitFixture(home, launch) {
   const origin = join(launch, "origin");
   const checkout = join(launch, "checkout");
@@ -1323,7 +1564,7 @@ async function assertWorktreeStrategy(strategy, worktree) {
   );
 }
 
-async function installedWorkerDelivery(failure, sendReceiptOverride) {
+async function installedWorkerDelivery(failure, sendReceiptOverride, recovery) {
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
   const stateFile = join(launch, "fixture.json");
@@ -1336,7 +1577,10 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
     archives = 0,
     launchKey,
     messageKey,
-    stageWorktree;
+    stageWorktree,
+    initialHandoff,
+    initialAssignment;
+  const messageKeys = new Set();
   const server = await adapterProject(
     launch,
     async (name, args) => {
@@ -1347,8 +1591,11 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
             threadId: args.threadId,
             projectId: "project",
             activeRunId: null,
+            latestRunId: sends ? "native-run-" + sends : null,
             status: sends ? "completed" : "idle",
             pendingRequestCount: 0,
+            pendingBackgroundTasks: [],
+            blockedOnThreadWait: false,
             archived: archives > 0,
             title: "issue-42 implement",
             parentThreadId: null,
@@ -1361,6 +1608,14 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
                   : worktree()
                 : null,
           },
+          recentRuns: Array.from({ length: sends }, (_, index) => ({
+            runId: "native-run-" + (index + 1),
+            ordinal: index + 1,
+            status: "completed",
+          })),
+          items: [],
+          earlierPosition: null,
+          hasMore: false,
         };
       }
       if (name === "t3_thread_launch") {
@@ -1385,22 +1640,58 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
         };
       }
       if (name === "t3_thread_send") {
-        assert.equal(++sends, 1);
+        sends++;
+        assert.ok(sends <= (recovery && !failure ? 2 : 1));
         assert.equal(args.threadId, "worker");
         assert.equal(args.mode, "queue");
         assert.match(args.clientRequestId, /^[0-9a-f-]{36}$/);
-        assert.match(args.message, /Issue Runner fixture/);
+        assert.match(
+          args.message,
+          sends === 1
+            ? /Issue Runner fixture/
+            : recovery === "invalid"
+              ? /Correct the .* handoff/
+              : /Continue unfinished work/,
+        );
+        assert.ok(!messageKeys.has(args.clientRequestId));
+        messageKeys.add(args.clientRequestId);
+        if (recovery) {
+          const { runs } = (await tool("listRuns")).structuredContent;
+          const { issues } = (
+            await tool("getRunStatus", { runId: runs[0].run.runId })
+          ).structuredContent;
+          const context = issues[0].issue;
+          assert.equal(context.nativeSessionReference, "worker");
+          assert.ok(context.assignmentId);
+          assert.equal(
+            await realpath(context.worktree),
+            await realpath(stageWorktree),
+          );
+          if (sends === 1) initialAssignment = context.assignmentId;
+          else assert.equal(context.assignmentId, initialAssignment);
+        }
         messageKey = args.clientRequestId;
         const receipt = {
           threadId: "worker",
-          messageId: "native-message",
-          runId: "native-run",
+          messageId: "native-message-" + sends,
+          runId: "native-run-" + sends,
           delivery: "started",
           status: "running",
         };
         if (failure === "send") return { ...receipt, ...sendReceiptOverride };
         const handoff = JSON.parse(args.message.match(/Handoff path: (.+)/)[1]);
         assert.ok(isAbsolute(handoff));
+        if (sends === 1) {
+          initialHandoff = handoff;
+          if (recovery === "missing") return receipt;
+          if (recovery === "invalid") {
+            await writeFile(handoff, JSON.stringify({ outcome: "invalid" }));
+            return receipt;
+          }
+        } else {
+          if (recovery === "missing") assert.equal(handoff, initialHandoff);
+          if (recovery === "invalid") assert.notEqual(handoff, initialHandoff);
+        }
         await writeFile(
           `${handoff}.tmp`,
           JSON.stringify({
@@ -1418,7 +1709,7 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       if (name === "t3_queue") return { items: [], nextCursor: null };
       if (name === "t3_thread_organize") {
         assert.deepEqual(args, { threadId: "worker", action: "archive" });
-        assert.equal(sends, 1);
+        assert.equal(sends, recovery ? 2 : 1);
         assert.equal(++archives, 1);
         return { sequence: 1 };
       }
@@ -1443,6 +1734,8 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       checkout,
       issueLabel: "",
       operationRetry: 0,
+      ...(failure === "recovery-limit" ? { agentRecoveryLimit: 0 } : {}),
+      ...(failure === "correction-limit" ? { handoffCorrectionLimit: 0 } : {}),
       workflow: { review: false },
       tracker: { reservationLabel: "fixture:reserved" },
       agents: { implement: agent, ciRepair: agent, conflictRepair: agent },
@@ -1509,16 +1802,24 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       assert.equal(pause.scope.kind, "issue");
       assert.equal(pause.scope.issue.issueNumber, 42);
       assert.equal(launches, 1);
-      assert.equal(sends, failure === "send" ? 1 : 0);
+      assert.equal(sends, failure === "launch" ? 0 : 1);
       assert.equal(archives, 0);
       if (failure === "launch") {
         assert.match(pause.reason.message, /Worktree/);
         assert.ok(pause.reason.message.includes(launchKey));
         assert.ok(pause.reason.message.includes('threadId: "worker"'));
-      } else {
+      } else if (failure === "send") {
         assert.match(pause.reason.message, /acknowledge/);
         assert.ok(pause.reason.message.includes(messageKey));
         assert.equal(pause.scope.issue.nativeSessionReference, "worker");
+      } else {
+        assert.equal(pause.scope.issue.nativeSessionReference, "worker");
+        assert.equal(
+          pause.operation,
+          failure === "recovery-limit"
+            ? "agent_recovery"
+            : "handoff_correction",
+        );
       }
       assert.equal(
         (await tool("endRun", { runId: paused.run.runId })).isError,
@@ -1532,7 +1833,7 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       );
       assert.deepEqual(
         [launches, sends, archives],
-        [1, failure === "send" ? 1 : 0, 0],
+        [1, failure === "launch" ? 0 : 1, 0],
       );
       assert.equal((await stat(stageWorktree)).isDirectory(), true);
       return;
@@ -1546,7 +1847,7 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
     );
     const result = await run;
     assert.equal(result.code, 0, result.output);
-    assert.deepEqual([launches, sends, archives], [1, 1, 1]);
+    assert.deepEqual([launches, sends, archives], [1, recovery ? 2 : 1, 1]);
     assert.equal(JSON.parse(await readFile(stateFile, "utf8")).closed, true);
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
   } finally {
@@ -1567,6 +1868,15 @@ test("installed Core pauses on a missing native run status without resending", (
   installedWorkerDelivery("send", { status: undefined }));
 test("installed Core pauses on an invalid native run status without resending", () =>
   installedWorkerDelivery("send", { status: "idle" }));
+
+test("installed Core recovers a missing Handoff in the same Worker", () =>
+  installedWorkerDelivery(undefined, undefined, "missing"));
+test("installed Core corrects invalid Handoff evidence in the same Worker", () =>
+  installedWorkerDelivery(undefined, undefined, "invalid"));
+test("installed Core preserves its recovery limit", () =>
+  installedWorkerDelivery("recovery-limit", undefined, "missing"));
+test("installed Core preserves its correction limit", () =>
+  installedWorkerDelivery("correction-limit", undefined, "invalid"));
 
 test("custom-only browser login and status preserve private endpoint credentials", async () => {
   const { cli, home } = await cliFixture();

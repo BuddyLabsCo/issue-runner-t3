@@ -1,6 +1,6 @@
 # T3 Code protocol
 
-Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3code) v0.1.11.
+Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3code) v0.1.14.
 
 ## MCP
 
@@ -11,16 +11,17 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | `orchestrator_capabilities` | Current calling thread | Invoking thread and inherited provider/model/options |
 | `t3_project_read` | `projectId` | Project workspace root |
 | `t3_project_list` | `limit: 1` | Authorization check |
-| `t3_thread_read` | `threadId` | Thread identity, Project, Worktree and Native Turn status |
+| `t3_thread_read` | `threadId`, `view`, `runLimit` | Thread identity, Project, Worktree, Native Turns and final replies |
 | `t3_thread_launch` | `projectId`, `title`, `modelSelection`, `workspaceStrategy`, `clientRequestId` | Create an idle task thread |
 | `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages |
+| `t3_thread_interrupt` | `threadId`, exact prior `runId` | Request ordinary interruption during explicit resume |
 | `t3_queue` | `threadId`, `action: "list"`, `limit: 1` | Check for queued turns |
 | `t3_thread_organize` | `threadId`, `action: "unarchive"` or `"archive"` | Reopen or archive threads |
 | `t3_thread_update` | `threadId`, `action: "rename"`, `title` | Rename threads |
 
 - Create with `modelSelection: {instanceId, model, options: [{id, value}]}` and `workspaceStrategy: {type: "existing_worktree", worktreePath: cwd}`.
-- Resume/archive require `activeRunId: null`, an inactive status (`idle`, `completed`, `failed`, `cancelled`, `interrupted`, `rolled_back`) and an empty queue (`items: []`, `nextCursor: null`).
-- Archive also requires no pending native requests, known background tasks or Thread wait.
+- Resume reopens the exact saved Thread and requests ordinary interruption of its prior active Native Turn, if still active. It accepts an acknowledged request without waiting for termination and preserves queued work.
+- Archive and readiness require inactivity, an empty queue, no pending native requests, known background tasks or Thread wait, and a subsequent Thread read.
 
 ## Terminal RPC
 
@@ -107,20 +108,32 @@ sequenceDiagram
     participant T as Native T3
     P->>T: t3_thread_read (saved threadId)
     T-->>P: Project, Worktree, Native Turn status
-    Note over P: Require exact identity and inactive Native Turn
+    Note over P: Verify exact identity and canonical Worktree
     P->>T: t3_queue (list, limit 1)
-    T-->>P: Empty queue
+    T-->>P: Queue snapshot (preserved)
     P->>T: t3_thread_read (same threadId)
     T-->>P: Revalidated thread
     opt Archived
         P->>T: t3_thread_organize (unarchive)
         T-->>P: Acknowledgement
     end
+    opt Prior Native Turn still active
+        P->>T: t3_thread_interrupt (exact runId, ordinary)
+        T-->>P: Interruption acknowledgement
+    end
     opt Title differs
         P->>T: t3_thread_update (rename)
         T-->>P: Acknowledgement
     end
 ```
+
+### Observe Worker settlement
+
+Core subscribes before submitting an Assignment. The Adapter polls the Thread and correlates the acknowledged native run IDs with the latest Native Turn. It checks the queue and re-reads the Thread before emitting `input_ready`.
+
+Initial idle state, unacknowledged submissions, pending work and a final reply starting with `[action required]` suppress readiness. A failed or interrupted relevant Turn can still be ready. Core alone checks Handoff evidence and applies recovery and correction limits.
+
+The Adapter emits `session_closed` for confirmed disappearance or unexpected archival, not for query or authorization failures. Polling reconciles temporary failures; revocation, unsubscribe and disposal stop observation without archiving retained Threads. Separate state and queue reads cannot guarantee an atomic readiness lock against concurrent human input.
 
 ### Archive a task thread
 

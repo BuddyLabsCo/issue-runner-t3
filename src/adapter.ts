@@ -3,9 +3,11 @@ import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative } from "node:path";
 import { parseArgs, promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   adapterContractVersion,
   type AgentMessage,
+  type AgentEvent,
   type PlatformAdapterConfig,
   type PlatformAdapter,
   type SessionOptions,
@@ -118,37 +120,45 @@ function matchesModelOptions(
   );
 }
 
+const terminalRunStatuses = new Set<unknown>([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+  "rolled_back",
+]);
+
 function isRunStatus(status: unknown) {
   return (
     typeof status === "string" &&
-    [
-      "preparing",
-      "queued",
-      "starting",
-      "running",
-      "waiting",
-      "completed",
-      "interrupted",
-      "failed",
-      "cancelled",
-      "rolled_back",
-    ].includes(status)
+    (isTerminalRun(status) ||
+      ["preparing", "queued", "starting", "running", "waiting"].includes(
+        status,
+      ))
   );
 }
 
 function hasInactiveRunStatus(thread: Record<string, unknown>) {
   return (
     thread.activeRunId === null &&
-    typeof thread.status === "string" &&
-    [
-      "idle",
-      "completed",
-      "failed",
-      "cancelled",
-      "interrupted",
-      "rolled_back",
-    ].includes(thread.status)
+    (thread.status === "idle" || isTerminalRun(thread.status))
   );
+}
+
+function isQuiescent(thread: Record<string, unknown>) {
+  return (
+    hasInactiveRunStatus(thread) &&
+    thread.pendingRequestCount === 0 &&
+    (thread.blockedOnThreadWait === undefined ||
+      thread.blockedOnThreadWait === false) &&
+    (thread.pendingBackgroundTasks === undefined ||
+      (Array.isArray(thread.pendingBackgroundTasks) &&
+        thread.pendingBackgroundTasks.length === 0))
+  );
+}
+
+function isTerminalRun(status: unknown) {
+  return terminalRunStatuses.has(status);
 }
 
 async function sameWorktree(saved: string, cwd: string) {
@@ -175,18 +185,23 @@ async function call(
   return result;
 }
 
-async function readThread(
+async function readThreadSnapshot(
   endpoint: string,
   threadId: string,
   projectId?: string,
   signal?: AbortSignal,
+  view?: "activity" | "messages",
 ) {
-  const { thread } = await call(
+  const result = await call(
     endpoint,
     "t3_thread_read",
-    { threadId },
+    {
+      threadId,
+      ...(view ? { view, runLimit: 50, limit: 100, maxCharsPerItem: 200 } : {}),
+    },
     signal,
   );
+  const { thread } = result;
   if (
     !thread ||
     typeof thread !== "object" ||
@@ -199,7 +214,23 @@ async function readThread(
   }
   if (projectId !== undefined && thread.projectId !== projectId)
     throw new Error("Saved T3 thread belongs to another project.");
-  return thread as Record<string, unknown> & { projectId: string };
+  return {
+    thread: thread as Record<string, unknown> & { projectId: string },
+    recentRuns: result.recentRuns,
+    items: result.items,
+    hasMore: result.hasMore,
+    earlierPosition: result.earlierPosition,
+  };
+}
+
+async function readThread(
+  endpoint: string,
+  threadId: string,
+  projectId?: string,
+  signal?: AbortSignal,
+) {
+  return (await readThreadSnapshot(endpoint, threadId, projectId, signal))
+    .thread;
 }
 
 async function verifyWorktree(thread: Record<string, unknown>, cwd: string) {
@@ -216,10 +247,14 @@ async function readResumeCandidate(
   threadId: string,
   projectId: string,
   cwd: string,
+  signal: AbortSignal,
 ) {
-  const thread = await readThread(endpoint, threadId, projectId);
+  const thread = await readThread(endpoint, threadId, projectId, signal);
   await verifyWorktree(thread, cwd);
-  if (!hasInactiveRunStatus(thread)) throw new Error(busyThreadMessage);
+  if (thread.parentThreadId !== null)
+    throw new Error("Saved T3 Worker Thread is not top-level.");
+  if (!hasInactiveRunStatus(thread) && !nativeId(thread.activeRunId))
+    throw new Error(busyThreadMessage);
   return thread;
 }
 
@@ -227,18 +262,46 @@ async function assertEmptyQueue(
   endpoint: string,
   threadId: string,
   message: string,
+  signal?: AbortSignal,
 ) {
-  const queue = await call(endpoint, "t3_queue", {
-    threadId,
-    action: "list",
-    limit: 1,
-  });
+  const queue = await call(
+    endpoint,
+    "t3_queue",
+    {
+      threadId,
+      action: "list",
+      limit: 1,
+    },
+    signal,
+  );
   if (
     !Array.isArray(queue.items) ||
     queue.items.length ||
     queue.nextCursor !== null
   )
     throw new Error(message);
+}
+
+async function interruptRun(
+  endpoint: string,
+  threadId: string,
+  runId: string,
+  signal: AbortSignal,
+) {
+  const receipt = await call(
+    endpoint,
+    "t3_thread_interrupt",
+    { threadId, runId },
+    signal,
+  );
+  if (
+    receipt.threadId !== threadId ||
+    receipt.runId !== runId ||
+    !(receipt.status === "interrupt_requested" || isTerminalRun(receipt.status))
+  )
+    throw new Error(
+      "T3 did not acknowledge interruption of the saved active run.",
+    );
 }
 
 async function resumeThread(
@@ -250,15 +313,27 @@ async function resumeThread(
   const [threadId] = args;
   if (threadId !== options.nativeSessionReference || args.length !== 1)
     throw new Error("Expected t3 resume <sessionref>.");
-  await readResumeCandidate(endpoint, threadId, projectId, options.cwd);
-  // A held queued turn can be older than the latest (terminal) run.
-  await assertEmptyQueue(endpoint, threadId, busyThreadMessage);
+  const prior = await readResumeCandidate(
+    endpoint,
+    threadId,
+    projectId,
+    options.cwd,
+    options.signal,
+  );
+  // Preserve held work. Re-read after the queue query in case a turn started.
+  await call(
+    endpoint,
+    "t3_queue",
+    { threadId, action: "list", limit: 1 },
+    options.signal,
+  );
   // An empty queue may mean a held turn started since the first read.
   const thread = await readResumeCandidate(
     endpoint,
     threadId,
     projectId,
     options.cwd,
+    options.signal,
   );
   if (
     typeof thread.archived !== "boolean" ||
@@ -282,6 +357,9 @@ async function resumeThread(
     if (!acknowledgedSequence(receipt.sequence))
       throw new Error("T3 did not acknowledge thread unarchive.");
   }
+  // Do not interrupt unrelated queued work that started during validation.
+  if (nativeId(prior.activeRunId) && thread.activeRunId === prior.activeRunId)
+    await interruptRun(endpoint, threadId, prior.activeRunId, options.signal);
   if (thread.title !== options.label) {
     options.signal.throwIfAborted();
     const receipt = await call(
@@ -317,16 +395,7 @@ async function archiveThread(
       throw new Error("T3 did not return the thread archival state.");
     if (!thread.archived) {
       await verifyWorktree(thread, cwd);
-      if (
-        !hasInactiveRunStatus(thread) ||
-        thread.pendingRequestCount !== 0 ||
-        (thread.blockedOnThreadWait != null &&
-          thread.blockedOnThreadWait !== false) ||
-        (thread.pendingBackgroundTasks != null &&
-          (!Array.isArray(thread.pendingBackgroundTasks) ||
-            thread.pendingBackgroundTasks.length > 0))
-      )
-        throw new Error(busy);
+      if (!isQuiescent(thread)) throw new Error(busy);
     }
     return thread.archived;
   }
@@ -351,6 +420,9 @@ interface OwnedSession {
   threadId: string;
   cwd: string;
   signal: AbortSignal;
+  controller: AbortController;
+  observation?: Promise<void>;
+  pendingRuns: Set<string>;
   messages: Map<
     string,
     { nativeMessageId: string; nativeRunId: string } | null
@@ -516,6 +588,7 @@ async function sendWorkerMessage(
       (receipt.delivery !== "started" && receipt.delivery !== "queued")
     )
       throw new Error("T3 did not acknowledge queued message delivery.");
+    session.pendingRuns.add(receipt.runId);
     messages.set(message.messageId, {
       nativeMessageId: receipt.messageId,
       nativeRunId: receipt.runId,
@@ -526,6 +599,198 @@ async function sendWorkerMessage(
       { cause: error },
     );
   }
+}
+
+type ThreadSnapshot = Awaited<ReturnType<typeof readThreadSnapshot>>;
+
+function settledRun(snapshot: ThreadSnapshot, pendingRuns: Set<string>) {
+  const { thread, recentRuns } = snapshot;
+  if (
+    !isQuiescent(thread) ||
+    !nativeId(thread.latestRunId) ||
+    !Array.isArray(recentRuns)
+  )
+    return;
+  const latest = recentRuns.find((run) => run?.runId === thread.latestRunId);
+  if (
+    !latest ||
+    !isTerminalRun(latest.status) ||
+    !Number.isSafeInteger(latest.ordinal) ||
+    latest.ordinal < 1
+  )
+    return;
+  for (const id of pendingRuns) {
+    const run = recentRuns.find((candidate) => candidate?.runId === id);
+    if (
+      !run ||
+      !isTerminalRun(run.status) ||
+      !Number.isSafeInteger(run.ordinal) ||
+      run.ordinal > latest.ordinal
+    )
+      return;
+  }
+  return { id: thread.latestRunId, ordinal: latest.ordinal as number };
+}
+
+function hasExplicitBlocker(snapshot: ThreadSnapshot, runId: string) {
+  if (!Array.isArray(snapshot.items)) return true;
+  const last = snapshot.items
+    .filter(
+      (item) =>
+        item?.sourceThreadId === snapshot.thread.threadId &&
+        item.visibility === "local" &&
+        item.runId === runId &&
+        item.type === "assistant_message" &&
+        !item.subagentId,
+    )
+    .sort((a, b) => b.position - a.position)[0];
+  if (last)
+    return (
+      typeof last.text !== "string" || last.text.startsWith("[action required]")
+    );
+  // If the message page contains the Turn's prompt, any later reply would be on this page.
+  if (
+    snapshot.items.some(
+      (item) =>
+        item?.sourceThreadId === snapshot.thread.threadId &&
+        item.runId === runId &&
+        item.type === "user_message",
+    )
+  )
+    return false;
+  return (
+    snapshot.earlierPosition !== null &&
+    (snapshot.earlierPosition !== undefined || snapshot.hasMore !== false)
+  );
+}
+
+async function readObservedThread(
+  endpoint: string,
+  projectId: string,
+  session: OwnedSession,
+  view: "activity" | "messages",
+) {
+  const snapshot = await readThreadSnapshot(
+    endpoint,
+    session.threadId,
+    projectId,
+    session.signal,
+    view,
+  );
+  if (snapshot.thread.archived === true)
+    throw new ThreadNotFoundError("Worker archived.");
+  await verifyWorktree(snapshot.thread, session.cwd);
+  return snapshot;
+}
+
+async function confirmReadyTurn(
+  endpoint: string,
+  projectId: string,
+  session: OwnedSession,
+  lastOrdinal: number,
+) {
+  const { messages, pendingRuns, signal, threadId } = session;
+  const revision = messages.size;
+  const first = await readObservedThread(
+    endpoint,
+    projectId,
+    session,
+    "activity",
+  );
+  // No relevant Turn before the first acknowledged Core submission.
+  if (first.thread.archived !== false || ![...messages.values()].at(-1)) return;
+  const turn = settledRun(first, pendingRuns);
+  if (!turn || turn.ordinal <= lastOrdinal) return;
+
+  await assertEmptyQueue(
+    endpoint,
+    threadId,
+    "Worker queue is not empty.",
+    signal,
+  );
+  const second = await readObservedThread(
+    endpoint,
+    projectId,
+    session,
+    "messages",
+  );
+  if (second.thread.archived !== false || messages.size !== revision) return;
+  const confirmed = settledRun(second, pendingRuns);
+  if (
+    confirmed?.id === turn.id &&
+    confirmed.ordinal === turn.ordinal &&
+    !hasExplicitBlocker(second, turn.id)
+  )
+    return { ...turn, revision };
+}
+
+async function observeWorker(
+  endpoint: string,
+  projectId: string,
+  session: OwnedSession,
+  onEvent: (event: AgentEvent) => void,
+) {
+  const { signal, pendingRuns } = session;
+  let lastOrdinal = 0;
+  while (!signal.aborted) {
+    try {
+      const turn = await confirmReadyTurn(
+        endpoint,
+        projectId,
+        session,
+        lastOrdinal,
+      );
+      if (turn && turn.revision === session.messages.size && !signal.aborted) {
+        lastOrdinal = turn.ordinal;
+        pendingRuns.clear();
+        onEvent({ type: "input_ready" });
+      }
+    } catch (error) {
+      if (!signal.aborted && error instanceof ThreadNotFoundError) {
+        session.controller.abort();
+        onEvent({ type: "session_closed" });
+        return;
+      }
+      // Transport, authorization and incomplete projections are not closure.
+      // Reconcile with a fresh snapshot on the next poll.
+    }
+    await delay(250, undefined, { signal }).catch(() => {});
+  }
+}
+
+function subscribeWorker(
+  endpoint: string,
+  projectId: string,
+  session: OwnedSession,
+  onEvent: (event: AgentEvent) => void,
+) {
+  session.signal.throwIfAborted();
+  if (session.observation)
+    throw new Error("Worker already has a subscription.");
+  session.observation = observeWorker(endpoint, projectId, session, onEvent);
+  return async () => stopObservation(session);
+}
+
+async function stopObservation(session: OwnedSession) {
+  session.controller.abort();
+  await session.observation;
+}
+
+function createOwnedSession(
+  threadId: string,
+  cwd: string,
+  signal: AbortSignal,
+): OwnedSession {
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  return {
+    threadId,
+    cwd,
+    signal: AbortSignal.any([signal, controller.signal]),
+    controller,
+    messages: new Map(),
+    pendingRuns: new Set(),
+  };
 }
 
 export async function createPlatformAdapter(
@@ -543,6 +808,7 @@ export async function createPlatformAdapter(
   const projectRoot = await readProjectRoot(endpoint, projectId);
   const sessions = new Map<SessionHandle, OwnedSession>();
   const closed = new WeakSet<SessionHandle>();
+  const lifetime = new AbortController();
   function owned(handle: SessionHandle) {
     const session = sessions.get(handle);
     if (!session) throw new Error("Unknown T3 session handle.");
@@ -554,11 +820,15 @@ export async function createPlatformAdapter(
         `T3 Thread ${threadId} at ${endpoint} in Project ${projectId} at ${cwd} already belongs to a live Agent Session.`,
       );
     const handle = {};
-    sessions.set(handle, { threadId, cwd, signal, messages: new Map() });
+    sessions.set(handle, createOwnedSession(threadId, cwd, signal));
     return { handle, nativeSessionReference: threadId };
   }
   return {
     async startSession(options) {
+      options = {
+        ...options,
+        signal: AbortSignal.any([options.signal, lifetime.signal]),
+      };
       const cwd = await validateWorktree(endpoint, projectRoot, options);
       const threadId = await launchWorker(
         endpoint,
@@ -570,8 +840,20 @@ export async function createPlatformAdapter(
       return bind(threadId, cwd, options.signal);
     },
     async resumeSession(options) {
+      options = {
+        ...options,
+        signal: AbortSignal.any([options.signal, lifetime.signal]),
+      };
       if (options.nativeSessionReference === launcherId)
         throw new Error("Cannot resume the containing T3 Thread as a Worker.");
+      if (
+        [...sessions.values()].some(
+          (session) => session.threadId === options.nativeSessionReference,
+        )
+      )
+        throw new Error(
+          "Saved T3 Thread already belongs to a live Agent Session.",
+        );
       const cwd = await validateWorktree(endpoint, projectRoot, options);
       const [tool, action, ...args] = options.command.trim().split(/\s+/);
       if (tool !== "t3" || action !== "resume")
@@ -582,9 +864,14 @@ export async function createPlatformAdapter(
     async sendMessage(handle, message) {
       await sendWorkerMessage(endpoint, projectId, owned(handle), message);
     },
+    async subscribeSessionEvents(handle, onEvent) {
+      return subscribeWorker(endpoint, projectId, owned(handle), onEvent);
+    },
     async closeSession(handle) {
       if (closed.has(handle)) return;
-      const { threadId, cwd } = owned(handle);
+      const session = owned(handle);
+      const { threadId, cwd } = session;
+      await stopObservation(session);
       try {
         await archiveThread(endpoint, threadId, projectId, cwd);
       } catch (error) {
@@ -597,6 +884,10 @@ export async function createPlatformAdapter(
       closed.add(handle);
     },
     async dispose() {
+      lifetime.abort();
+      await Promise.all(
+        [...sessions.values()].map((session) => session.observation),
+      );
       sessions.clear();
     },
   };
