@@ -10,7 +10,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export const defaultEndpoint = "http://127.0.0.1:3773/mcp";
 export const operateScope = "orchestration:operate";
@@ -73,24 +73,33 @@ function isCredential(value: unknown): value is Credential {
   );
 }
 
-async function checkPrivate(path: string, directory: boolean) {
-  const info = await lstat(path);
-  if (
-    (directory ? !info.isDirectory() : !info.isFile()) ||
-    (process.platform !== "win32" &&
-      (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))
-  ) {
-    throw new Error("Credential storage is not private.");
+async function checkPrivate(path: string) {
+  for (const [target, directory] of [
+    [dirname(path), true],
+    [path, false],
+  ] as const) {
+    const info = await lstat(target);
+    if (
+      (directory ? !info.isDirectory() : !info.isFile()) ||
+      (process.platform !== "win32" &&
+        (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))
+    ) {
+      throw new Error("Credential storage is not private.");
+    }
   }
   if (process.platform === "win32") {
+    // Check both ACLs on every read, without starting PowerShell twice.
     windowsAcl(
       path,
       `
-      $acl = Get-Acl -LiteralPath $env:ISSUE_RUNNER_T3_CREDENTIAL_PATH
-      $allowed = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' })
-      if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value -or
-          $allowed.Count -eq 0 -or @($allowed | Where-Object { $_.IdentityReference.Value -ne $sid.Value }).Count -ne 0) {
-        throw 'Credential storage is not private.'
+      $file = $env:ISSUE_RUNNER_T3_CREDENTIAL_PATH
+      foreach ($target in @([System.IO.Path]::GetDirectoryName($file), $file)) {
+        $acl = Get-Acl -LiteralPath $target
+        $allowed = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' })
+        if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value -or
+            $allowed.Count -eq 0 -or @($allowed | Where-Object { $_.IdentityReference.Value -ne $sid.Value }).Count -ne 0) {
+          throw 'Credential storage is not private.'
+        }
       }
     `,
     );
@@ -143,8 +152,7 @@ export async function requireCredential(endpoint: string): Promise<Credential> {
   const path = credentialPath(endpoint);
   let credential: unknown;
   try {
-    await checkPrivate(join(homedir(), ".issue-runner-t3"), true);
-    await checkPrivate(path, false);
+    await checkPrivate(path);
     credential = JSON.parse(await readFile(path, "utf8"));
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === "ENOENT";

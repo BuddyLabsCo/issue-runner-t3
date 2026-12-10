@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { openSync, closeSync, readFileSync } from "node:fs";
 import {
   chmod,
@@ -23,6 +24,11 @@ import { parse, stringify } from "yaml";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { substitute } from "./fixtures/mcp-substitute.mjs";
+import {
+  configureDeliveryProject,
+  deliveryCapabilities,
+  deliveryContext,
+} from "./fixtures/delivery-project.mjs";
 
 let root, bin, packageRoot;
 function windowsPowerShellEnv(overrides) {
@@ -314,6 +320,131 @@ test("installed Runner includes its discoverable companion skill", async () => {
       )
     ).isFile(),
   );
+});
+
+test("installed Skill validates Core configuration and effective endpoint before preparing the native Supervisor", async (t) => {
+  const { home, launch, cli } = await cliFixture();
+  const { checkout } = await gitFixture(home, launch);
+  execFileSync(
+    "git",
+    ["remote", "set-url", "origin", "https://github.com/fixture/demo.git"],
+    { cwd: checkout },
+  );
+  let changedProject = "other-project";
+  const threadResponse = (projectId) => (name, args) => {
+    assert.equal(name, "t3_thread_read");
+    assert.equal(args.threadId, "invoker");
+    return { thread: { threadId: "invoker", projectId } };
+  };
+  const server = await substitute(threadResponse("project"));
+  const changed = await substitute((name, args) =>
+    threadResponse(changedProject)(name, args),
+  );
+  t.after(() => Promise.all([server.close(true), changed.close(true)]));
+  assert.equal(
+    (await cli(["auth", "login", server.endpoint], { approve })).code,
+    0,
+  );
+  const coreEntry = createRequire(join(packageRoot, "package.json")).resolve(
+    "issue-runner-core/cli",
+  );
+  const core = await import(new URL("config.js", pathToFileURL(coreEntry)));
+  const {
+    config,
+    configPath,
+    original: configuration,
+  } = await configureDeliveryProject(
+    core,
+    launch,
+    checkout,
+    "current",
+    server.endpoint,
+  );
+  const skill = join(packageRoot, "skills", "issue-runner-t3");
+  const alias = join(launch, "package-alias");
+  await symlink(
+    packageRoot,
+    alias,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const request = {
+    project: { id: "project", workspaceRoot: checkout },
+    thread: {
+      threadId: "invoker",
+      projectId: "project",
+      runtimeMode: "full-access",
+      worktreePath: null,
+    },
+    capabilities: deliveryCapabilities("invoker"),
+    launchDirectory: launch,
+    selection: { kind: "document" },
+  };
+  const prepare = (input) =>
+    cli([], {
+      entry: join(
+        alias,
+        "skills",
+        "issue-runner-t3",
+        "scripts",
+        "prepare-delivery.mjs",
+      ),
+      control: (child) => child.stdin.end(JSON.stringify(input)),
+    });
+  const result = await prepare(request);
+  assert.equal(result.code, 0, result.output);
+  const args = JSON.parse(result.output);
+  assert.deepEqual(args.workspaceStrategy, { type: "root" });
+  assert.ok(!Object.hasOwn(args, "modelSelection"));
+  const role = await readFile(
+    join(skill, "references", "supervisor.md"),
+    "utf8",
+  );
+  assert.ok(args.message.startsWith(role));
+  assert.match(role, /stopOnSettle: false/);
+  assert.match(role, /T3CODE_THREAD_ID/);
+  assert.match(role, /exact Terminal for five seconds/);
+  assert.match(role, /end the Native Turn and wait for events/);
+  assert.ok(args.message.includes(configuration));
+  const context = deliveryContext(args.message);
+  assert.equal(context.checkout, await realpath(checkout));
+  assert.equal(context.launchDirectory, await realpath(launch));
+  assert.equal(
+    context.command,
+    "issue-runner-t3 run --project=demo --document",
+  );
+  assert.equal(await readFile(configPath, "utf8"), configuration);
+  const draft = structuredClone(config);
+  draft.platformAdapter.mcpUrl = changed.endpoint;
+  const edited = {
+    ...request,
+    originalConfigYaml: configuration,
+    configYaml: stringify(draft),
+  };
+  const refused = await prepare(edited);
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.output, /Missing credentials/);
+  assert.ok(refused.output.includes(changed.endpoint));
+  assert.doesNotMatch(refused.output, /clientRequestId/);
+  assert.equal(await readFile(configPath, "utf8"), configuration);
+  assert.equal(
+    (await cli(["auth", "login", changed.endpoint], { approve })).code,
+    0,
+  );
+  const wrongProject = await prepare(edited);
+  assert.notEqual(wrongProject.code, 0);
+  assert.match(wrongProject.output, /effective T3 endpoint cannot verify/);
+  assert.equal(await readFile(configPath, "utf8"), configuration);
+  changedProject = "project";
+  const reads = changed.state.finishedToolResponses.length;
+  const accepted = await prepare(edited);
+  assert.equal(accepted.code, 0, accepted.output);
+  assert.ok(changed.state.finishedToolResponses.length > reads);
+  const saved = await readFile(configPath, "utf8");
+  assert.ok(JSON.parse(accepted.output).message.includes(saved));
+  assert.equal(parse(saved).platformAdapter.mcpUrl, changed.endpoint);
+  await core.loadProject(launch, "demo", {
+    requireDocumentationMaintenance: true,
+  });
 });
 
 async function initProject(cli, launch, key = "demo", endpoint) {

@@ -54,26 +54,23 @@ sequenceDiagram
     T-->>R: Projects
 ```
 
-### Launch Runner from the companion Skill
+### Launch a Supervisor from the companion Skill
 
 ```mermaid
 sequenceDiagram
     participant S as Companion Skill
     participant T as Native T3
-    S->>T: orchestrator_capabilities
-    T-->>S: Thread ID, provider/model/options
-    S->>T: t3_thread_read, t3_project_read
-    T-->>S: Project and workspace root
-    S->>T: t3 thread show
-    S->>T: t3 auth session issue
-    T-->>S: Terminal credential
-    S->>T: POST /api/auth/websocket-ticket/rpc
-    T-->>S: WebSocket ticket
-    S->>T: terminal.open
-    T-->>S: Terminal snapshot
-    S->>T: terminal.write (command plus Enter)
-    T-->>S: Acknowledgement
-    Note over S,T: Disconnect leaves Runner running
+    participant P as Supervisor
+    S->>T: orchestrator_capabilities, t3_thread_read, t3_project_read
+    T-->>S: Owning Project and workspace root
+    Note over S: Verify selection and prepare effective config
+    S->>T: t3_thread_launch (root, role and task context)
+    T-->>S: Supervisor Thread receipt
+    T->>P: Initial Native Turn
+    P->>T: Open dedicated integrated Terminal (stopOnSettle: false)
+    P->>T: Verify Terminal identity and start Runner
+    Note over P,T: Observe exact Terminal for five seconds
+    Note over P,T: End Turn; Runner stays alive
 ```
 
 ### Create a task thread and submit an Assignment
