@@ -2702,6 +2702,31 @@ async function installedWorkerDelivery({
         new Promise((resolve) => setTimeout(resolve, 100)),
       ]);
       assert.equal(early, undefined, early?.output);
+      // Wait for observable milestones before reading the registry: each Core
+      // query launches a Windows ACL check, even when nothing has changed.
+      const workerWakeCount = workerWakes().length;
+      const queuedReady = resumePhase === "queued" && queuedPolls >= 3;
+      const interventionReady =
+        intervention &&
+        ((interventionPhase === "question" &&
+          workerWakeCount >= 1 &&
+          interventionPolls >= 3) ||
+          (interventionPhase === "marker" &&
+            workerWakeCount >= 2 &&
+            interventionPolls >= actedPoll + 3) ||
+          (interventionPhase === "second-marker" && workerWakeCount >= 3) ||
+          (interventionPhase === "supervisor-followup" &&
+            workerWakeCount >= 4 &&
+            !handoffWritten));
+      if (
+        !interventionReady &&
+        !queuedReady &&
+        !(resumePhase === "marked" && workerWakeCount) &&
+        !wakes.some(
+          (wake) => wake.type === "pause" || wake.event === "run_completed",
+        )
+      )
+        continue;
       const result = await tool("listRuns");
       assert.notEqual(result.isError, true);
       const { runs } = result.structuredContent;
@@ -2710,7 +2735,7 @@ async function installedWorkerDelivery({
       if (!live) continue;
       assert.equal(live.run.project, "demo");
       assert.deepEqual(live.run.selection, { kind: "issue", issueNumber: 42 });
-      if (resumePhase === "queued" && queuedPolls >= 3) {
+      if (queuedReady) {
         assert.equal(sends, 2);
         resumePhase = "marked";
       }
@@ -2724,9 +2749,9 @@ async function installedWorkerDelivery({
         // The resumed Session observes the human's subsequent Turn.
         resumePhase = "settled";
       }
-      if (intervention && workerWakes().length) {
+      if (interventionReady) {
         const first = workerWakes()[0];
-        if (interventionPhase === "question" && interventionPolls >= 3) {
+        if (interventionPhase === "question") {
           assert.equal(sends, 1);
           assert.equal(status.structuredContent.state, "running");
           const { core, ...identity } = first;
@@ -2785,11 +2810,7 @@ async function installedWorkerDelivery({
           assert.equal(await consumeWake(first), "stale_request");
           assert.equal(responseAttempts, 1);
           actedPoll = interventionPolls;
-        } else if (
-          interventionPhase === "marker" &&
-          workerWakes().length >= 2 &&
-          interventionPolls >= actedPoll + 3
-        ) {
+        } else if (interventionPhase === "marker") {
           assert.equal(sends, 1);
           assert.equal(status.structuredContent.state, "running");
           const marker = workerWakes()[1];
@@ -2838,10 +2859,7 @@ async function installedWorkerDelivery({
           );
           assert.equal(await consumeWake(marker), "stale_turn");
           assert.equal(continuationAttempts, 1);
-        } else if (
-          interventionPhase === "second-marker" &&
-          workerWakes().length >= 3
-        ) {
+        } else if (interventionPhase === "second-marker") {
           assert.equal(sends, 2);
           assert.equal(status.structuredContent.state, "running");
           const marker = workerWakes()[2];
@@ -2877,11 +2895,7 @@ async function installedWorkerDelivery({
           );
           assert.equal(await consumeWake(marker), "stale_turn");
           assert.equal(continuationAttempts, 2);
-        } else if (
-          interventionPhase === "supervisor-followup" &&
-          workerWakes().length >= 4 &&
-          !handoffWritten
-        ) {
+        } else if (interventionPhase === "supervisor-followup") {
           assert.equal(sends, 2);
           assert.equal(status.structuredContent.state, "running");
           const marker = workerWakes()[3];
