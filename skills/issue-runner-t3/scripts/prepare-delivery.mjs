@@ -1,17 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  copyFileSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { callMcp } from "../../../dist/authorization.js";
@@ -22,6 +12,9 @@ import {
   projectIdentity,
   configDocument,
   validateProfiles,
+  promptRoles,
+  readPrompts,
+  validateCoreConfig,
 } from "./project-config.mjs";
 
 function select({ kind, issue, issues, parent, noAutoMerge = false }) {
@@ -80,28 +73,6 @@ function select({ kind, issue, issues, parent, noAutoMerge = false }) {
   if (!selected) throw new Error("Invalid Delivery Task selection.");
   if (noAutoMerge) selected.args.push("--no-auto-merge");
   return selected;
-}
-
-async function loadEffectiveConfig(projectKey, source, prompts, selection) {
-  // Core's pinned package has no public validation export. Reuse its installed
-  // loader on a disposable Project rather than maintain another schema or run Core.
-  const { loadProject } = await import(
-    new URL("config.js", import.meta.resolve("issue-runner-core/cli"))
-  );
-  const scratch = mkdtempSync(join(tmpdir(), "issue-runner-validate-"));
-  try {
-    const project = join(scratch, projectKey);
-    mkdirSync(join(project, "prompts"), { recursive: true });
-    for (const prompt of prompts)
-      copyFileSync(prompt, join(project, "prompts", basename(prompt)));
-    writeFileSync(join(project, "config.yaml"), source, { mode: 0o600 });
-    const { config } = await loadProject(scratch, projectKey, {
-      requireDocumentationMaintenance: selection.kind === "document",
-    });
-    return config;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
 }
 
 async function authorizeDelivery(endpoint, thread) {
@@ -164,7 +135,7 @@ export async function prepareDelivery(
     throw new Error(
       "Select Issues through the Delivery Task selection, not the config draft.",
     );
-  const prompts = ["implement", "review", "documentation"].map((role) =>
+  const prompts = promptRoles.map((role) =>
     join(projectDirectory, "prompts", `${role}.md`),
   );
   for (const prompt of prompts)
@@ -204,11 +175,10 @@ export async function prepareDelivery(
     configYaml === undefined && selected.issueList === undefined
       ? original
       : effective.toString();
-  const config = await loadEffectiveConfig(
+  const config = await validateCoreConfig(
     projectKey,
-    effectiveYaml,
-    prompts,
-    selection,
+    { configYaml: effectiveYaml, prompts: readPrompts(projectDirectory) },
+    { requireDocumentationMaintenance: selection.kind === "document" },
   );
   validateProfiles(config, capabilities, thread);
   // Core 2.0 ignores the former terminalPlugins settings. Reject them rather

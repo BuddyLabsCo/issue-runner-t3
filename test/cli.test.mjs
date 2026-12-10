@@ -1292,10 +1292,8 @@ test("invalid initialization proposals leave the Project untouched", async () =>
   });
   assert.notEqual(denied.code, 0);
   assert.match(denied.output, /Full Access/);
-  const result = await init({
-    ...request,
-    mcpUrl: "http://127.0.0.1:4545/mcp/",
-  });
+  request.mcpUrl = "http://127.0.0.1:4545/mcp/";
+  const result = await init(request);
   assert.equal(result.code, 0, result.output);
   const draft = JSON.parse(result.output);
   const config = parse(draft.configYaml);
@@ -1328,6 +1326,65 @@ test("invalid initialization proposals leave the Project untouched", async () =>
     assert.match(rejected.output, error);
     await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
   }
+});
+
+test("initialization requires advertised Full Access on every selected Worker provider", async () => {
+  const { launchDirectory, request, init } = await projectInitFixture();
+  const result = await init(request);
+  assert.equal(result.code, 0, result.output);
+  const draft = JSON.parse(result.output);
+  const config = parse(draft.configYaml);
+  config.agents.review.start = "t3 start --provider other --model current";
+  for (const runtimeModes of [undefined, null, ["approval-required"]]) {
+    const provider = { ...request.capabilities.providers[0], runtimeModes };
+    const unverifiedDraft = await init({
+      ...request,
+      capabilities: { ...request.capabilities, providers: [provider] },
+    });
+    assert.notEqual(unverifiedDraft.code, 0, unverifiedDraft.output);
+    assert.match(unverifiedDraft.output, /Worker profile: implement/);
+    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
+
+    const unverifiedApproval = await init({
+      ...request,
+      capabilities: {
+        ...request.capabilities,
+        providers: [
+          ...request.capabilities.providers,
+          { ...provider, providerInstanceId: "other" },
+        ],
+      },
+      approvedDraft: { ...draft, configYaml: stringify(config) },
+    });
+    assert.notEqual(unverifiedApproval.code, 0, unverifiedApproval.output);
+    assert.match(unverifiedApproval.output, /Worker profile: review/);
+    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
+  }
+});
+
+test("initialization accepts only the effective endpoint verified for the request", async () => {
+  const { configPath, launchDirectory, request, init } =
+    await projectInitFixture();
+  request.mcpUrl = "http://127.0.0.1:4545/mcp/";
+  const result = await init(request);
+  assert.equal(result.code, 0, result.output);
+  const draft = JSON.parse(result.output);
+  const config = parse(draft.configYaml);
+  for (const platformAdapter of [{ mcpUrl: "http://127.0.0.1:4546/mcp" }, {}]) {
+    const changed = await init({
+      ...request,
+      approvedDraft: {
+        ...draft,
+        configYaml: stringify({ ...config, platformAdapter }),
+      },
+    });
+    assert.notEqual(changed.code, 0, changed.output);
+    assert.match(changed.output, /verified.*endpoint/i);
+    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
+  }
+  const approved = await init({ ...request, approvedDraft: draft });
+  assert.equal(approved.code, 0, approved.output);
+  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
 });
 
 test("Core init creates the published templates without credentials", async () => {

@@ -1,8 +1,55 @@
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { isMap, parseDocument } from "yaml";
+
+// Core's pinned package has no public validation export; use its installed
+// initializer, templates and loader rather than maintain a competing schema.
+const coreEntry = import.meta.resolve("issue-runner-core/cli");
+const { initializeProject, loadProject } = await import(
+  new URL("config.js", coreEntry)
+);
+export { initializeProject };
+export const coreTemplates = fileURLToPath(new URL("../templates/", coreEntry));
+export const promptRoles = ["implement", "review", "documentation"];
+
+export function readPrompts(directory) {
+  return Object.fromEntries(
+    promptRoles.map((role) => [
+      role,
+      readFileSync(join(directory, "prompts", role + ".md"), "utf8"),
+    ]),
+  );
+}
+
+export function writeProjectFiles(directory, { configYaml, prompts }) {
+  writeFileSync(join(directory, "config.yaml"), configYaml, { mode: 0o600 });
+  for (const role of promptRoles)
+    writeFileSync(join(directory, "prompts", role + ".md"), prompts[role]);
+}
+
+export async function validateCoreConfig(projectKey, draft, options) {
+  const scratch = mkdtempSync(join(tmpdir(), "issue-runner-validate-"));
+  try {
+    const directory = join(scratch, projectKey);
+    mkdirSync(join(directory, "prompts"), { recursive: true });
+    writeProjectFiles(directory, draft);
+    const { config } = await loadProject(scratch, projectKey, options);
+    return config;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
 
 export const positiveIssue = (number) =>
   Number.isSafeInteger(number) && number > 0;
@@ -152,7 +199,8 @@ export function validateProfiles(config, capabilities, thread) {
     const model = provider?.models?.find((m) => m.id === values.model);
     if (
       !model ||
-      (provider.runtimeModes && !provider.runtimeModes.includes("full-access"))
+      !Array.isArray(provider.runtimeModes) ||
+      !provider.runtimeModes.includes("full-access")
     )
       throw invalid();
     const seen = new Set();

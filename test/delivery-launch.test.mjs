@@ -396,7 +396,7 @@ test("invalid effective Core and T3 settings never overwrite the original config
 });
 
 test("an unadvertised or mismatched capability snapshot cannot authorize delivery", async (t) => {
-  const { request, original, configPath, tracker, authorize } =
+  const { request, original, configPath, tracker, authorize, authorized } =
     await fixture(t);
   await assert.rejects(
     () =>
@@ -408,6 +408,14 @@ test("an unadvertised or mismatched capability snapshot cannot authorize deliver
     /capabilities/,
   );
   assert.equal(await readFile(configPath, "utf8"), original);
+  const capabilities = structuredClone(request.capabilities);
+  delete capabilities.providers[0].runtimeModes;
+  await assert.rejects(
+    () => prepareDelivery({ ...request, capabilities }, tracker, authorize),
+    /Worker profile/,
+  );
+  assert.equal(await readFile(configPath, "utf8"), original);
+  assert.deepEqual(authorized, []);
 });
 
 test("legacy terminalPlugins settings are rejected before saving a draft", async (t) => {

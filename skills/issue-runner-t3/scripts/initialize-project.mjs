@@ -1,12 +1,4 @@
-import {
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { parseDocument } from "yaml";
 import { normalizeEndpoint } from "../../../dist/credentials.js";
@@ -14,23 +6,15 @@ import {
   configDocument,
   projectIdentity,
   validateProfiles,
+  initializeProject,
+  coreTemplates,
+  promptRoles,
+  readPrompts,
+  writeProjectFiles,
+  validateCoreConfig,
 } from "./project-config.mjs";
 
-// Use the same pinned Core initializer and loader as the CLI.
-const coreEntry = import.meta.resolve("issue-runner-core/cli");
-const core = await import(new URL("config.js", coreEntry));
-const templates = new URL("../templates/", coreEntry);
-const promptRoles = ["implement", "review", "documentation"];
 const workerRoles = [...promptRoles, "ciRepair", "conflictRepair"];
-
-function readPrompts(directory) {
-  return Object.fromEntries(
-    promptRoles.map((role) => [
-      role,
-      readFileSync(join(directory, "prompts", role + ".md"), "utf8"),
-    ]),
-  );
-}
 
 function defaultConfiguration(request, checkout, repository) {
   const { capabilities, thread } = request;
@@ -57,22 +41,13 @@ function defaultConfiguration(request, checkout, repository) {
   );
   validateProfiles({ agents }, capabilities, thread);
   const config = parseDocument(
-    readFileSync(new URL("config.yaml", templates), "utf8"),
+    readFileSync(join(coreTemplates, "config.yaml"), "utf8"),
   );
   config.set("repository", repository);
   config.set("checkout", checkout);
   config.set("platformAdapter", { mcpUrl: normalizeEndpoint(request.mcpUrl) });
   config.set("agents", agents);
   return config.toString();
-}
-
-function writeDraft(directory, draft) {
-  writeFileSync(join(directory, "config.yaml"), draft.configYaml);
-  for (const role of promptRoles)
-    writeFileSync(
-      join(directory, "prompts", role + ".md"),
-      draft.prompts[role],
-    );
 }
 
 function validateApprovedDraft(
@@ -97,7 +72,11 @@ function validateApprovedDraft(
   const config = document.toJS();
   if (document.has("terminalPlugins"))
     throw new Error("Use platformAdapter with Core 2.0, not terminalPlugins.");
-  normalizeEndpoint(config.platformAdapter?.mcpUrl);
+  if (
+    normalizeEndpoint(config.platformAdapter?.mcpUrl) !==
+    normalizeEndpoint(request.mcpUrl)
+  )
+    throw new Error("The approved draft must use the verified T3 endpoint.");
   for (const role of workerRoles)
     if (!config.agents?.[role])
       throw new Error(`Missing T3 Worker profile: ${role}.`);
@@ -140,28 +119,16 @@ async function initialize(request) {
       status: "draft",
       projectDirectory,
       configYaml: defaultConfiguration(request, checkout, repository),
-      prompts: Object.fromEntries(
-        promptRoles.map((role) => [
-          role,
-          readFileSync(new URL(`prompts/${role}.md`, templates), "utf8"),
-        ]),
-      ),
+      prompts: readPrompts(coreTemplates),
     };
   }
 
   validateApprovedDraft(request, projectDirectory, checkout, repository);
   // Validate the approved bytes with Core before creating the owning Project.
-  const scratch = mkdtempSync(join(tmpdir(), "issue-runner-init-"));
-  try {
-    const directory = await core.initializeProject(scratch, projectKey);
-    writeDraft(directory, approvedDraft);
-    await core.loadProject(scratch, projectKey);
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  await validateCoreConfig(projectKey, approvedDraft);
   mkdirSync(launchDirectory, { recursive: true });
-  const directory = await core.initializeProject(launchDirectory, projectKey);
-  writeDraft(directory, approvedDraft);
+  const directory = await initializeProject(launchDirectory, projectKey);
+  writeProjectFiles(directory, approvedDraft);
   return { ...approvedDraft, status: "initialized" };
 }
 
