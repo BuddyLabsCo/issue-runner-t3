@@ -432,6 +432,13 @@ interface OwnedSession {
   signal: AbortSignal;
   controller: AbortController;
   observation?: Promise<void>;
+  interventions: Set<string>;
+  wakes: Set<Promise<void>>;
+  latestSubmission?: {
+    messageId: string;
+    assignmentId: string;
+    nativeRunId: string;
+  };
   // Values bound the ordinal of a positively settled submission; undefined is unknown.
   pendingRuns: Map<string, number | undefined>;
   messages: Map<
@@ -607,6 +614,11 @@ async function sendWorkerMessage(
     if (!isQueuedReceipt(receipt, threadId))
       throw new Error("T3 did not acknowledge queued message delivery.");
     session.pendingRuns.set(receipt.runId, undefined);
+    session.latestSubmission = {
+      messageId: message.messageId,
+      assignmentId: message.assignmentId,
+      nativeRunId: receipt.runId,
+    };
     messages.set(message.messageId, {
       nativeMessageId: receipt.messageId,
       nativeRunId: receipt.runId,
@@ -728,7 +740,7 @@ async function reconcileHistoricalRun(
 function messageBlocker(
   snapshot: ThreadSnapshot,
   runId: string,
-): boolean | undefined {
+): boolean | "action_required" | undefined {
   if (!Array.isArray(snapshot.items)) return true;
   const last = snapshot.items
     .filter(
@@ -741,9 +753,11 @@ function messageBlocker(
     )
     .sort((a, b) => b.position - a.position)[0];
   if (last)
-    return (
-      typeof last.text !== "string" || last.text.startsWith("[action required]")
-    );
+    return typeof last.text !== "string"
+      ? true
+      : last.text.startsWith("[action required]")
+        ? "action_required"
+        : false;
   // If the message page contains the Turn's prompt, any later reply would be on this page.
   if (
     snapshot.items.some(
@@ -785,11 +799,60 @@ async function readObservedThread(
   return snapshot;
 }
 
+type Intervention =
+  | { intervention: "native_question"; requestId: string; nativeRunId: null }
+  | { intervention: "action_required"; nativeRunId: string };
+
+type WorkerInterventionNotification = Intervention & {
+  type: "worker_intervention";
+  threadId: string;
+  threadLink: string | null;
+  core: {
+    runId: string | null;
+    worktree: string;
+    submission: OwnedSession["latestSubmission"] | null;
+  };
+};
+
+type ReportIntervention = (
+  session: OwnedSession,
+  snapshot: ThreadSnapshot,
+  intervention: Intervention,
+) => void;
+
+async function reportPendingQuestions(
+  endpoint: string,
+  session: OwnedSession,
+  snapshot: ThreadSnapshot,
+  report: ReportIntervention,
+) {
+  if (!validOrdinal(snapshot.thread.pendingRequestCount)) return;
+  const result = await call(
+    endpoint,
+    "t3_pending_request",
+    {
+      threadId: session.threadId,
+      action: "list",
+    },
+    session.signal,
+  );
+  if (!Array.isArray(result.requestIds)) return;
+  for (const requestId of result.requestIds) {
+    if (nativeId(requestId))
+      report(session, snapshot, {
+        intervention: "native_question",
+        requestId,
+        nativeRunId: null,
+      });
+  }
+}
+
 async function confirmReadyTurn(
   endpoint: string,
   projectId: string,
   session: OwnedSession,
   lastOrdinal: number,
+  report: ReportIntervention,
 ) {
   const { messages, pendingRuns, signal, threadId } = session;
   const revision = messages.size;
@@ -799,8 +862,11 @@ async function confirmReadyTurn(
     session,
     "activity",
   );
-  // No relevant Turn before the first acknowledged Core submission.
-  if (first.thread.archived !== false || ![...messages.values()].at(-1)) return;
+  if (first.thread.archived !== false) return;
+  // Exact native questions are actionable even without a Core submission.
+  await reportPendingQuestions(endpoint, session, first, report);
+  // No relevant settled Turn before the first acknowledged Core submission.
+  if (![...messages.values()].at(-1)) return;
   rememberTerminalRuns(first, pendingRuns);
   const turn = settledTurn(first);
   if (!turn || turn.ordinal <= lastOrdinal) return;
@@ -833,6 +899,13 @@ async function confirmReadyTurn(
     )
       return;
     const blocker = messageBlocker(page, turn.id);
+    if (blocker === "action_required") {
+      report(session, page, {
+        intervention: "action_required",
+        nativeRunId: turn.id,
+      });
+      return;
+    }
     if (blocker !== undefined)
       return blocker ? undefined : { ...turn, revision };
     const cursor = page.earlierPosition;
@@ -852,6 +925,7 @@ async function observeWorker(
   projectId: string,
   session: OwnedSession,
   onEvent: (event: AgentEvent) => void,
+  report: ReportIntervention,
 ) {
   const { signal, pendingRuns } = session;
   let lastOrdinal = 0;
@@ -862,6 +936,7 @@ async function observeWorker(
         projectId,
         session,
         lastOrdinal,
+        report,
       );
       if (turn && turn.revision === session.messages.size && !signal.aborted) {
         lastOrdinal = turn.ordinal;
@@ -886,17 +961,25 @@ function subscribeWorker(
   projectId: string,
   session: OwnedSession,
   onEvent: (event: AgentEvent) => void,
+  report: ReportIntervention,
 ) {
   session.signal.throwIfAborted();
   if (session.observation)
     throw new Error("Worker already has a subscription.");
-  session.observation = observeWorker(endpoint, projectId, session, onEvent);
+  session.observation = observeWorker(
+    endpoint,
+    projectId,
+    session,
+    onEvent,
+    report,
+  );
   return async () => stopObservation(session);
 }
 
 async function stopObservation(session: OwnedSession) {
   session.controller.abort();
   await session.observation;
+  await Promise.all(session.wakes);
 }
 
 function createOwnedSession(
@@ -912,24 +995,33 @@ function createOwnedSession(
     signal: AbortSignal.any([signal, controller.signal]),
     controller,
     messages: new Map(),
+    interventions: new Set(),
+    wakes: new Set(),
     pendingRuns: new Map(),
   };
 }
 
-async function createCoreNotificationHandler(
+async function createSupervisorNotifications(
   endpoint: string,
   launcherId: string,
 ) {
-  const wakeTemplate = await readFile(
+  const coreTemplate = await readFile(
     new URL(
       "../skills/issue-runner-t3/references/supervisor-wake.md",
       import.meta.url,
     ),
     "utf8",
   );
+  const interventionTemplate = await readFile(
+    new URL(
+      "../skills/issue-runner-t3/references/worker-intervention.md",
+      import.meta.url,
+    ),
+    "utf8",
+  );
   let runId: string | undefined;
   const notifications: CoreNotification[] = [];
-  return async (notification: CoreNotification) => {
+  async function onCoreNotification(notification: CoreNotification) {
     runId ??= notification.runId;
     if (notification.runId !== runId) {
       console.error(
@@ -953,26 +1045,70 @@ async function createCoreNotificationHandler(
       console.log(`Core batch completed: ${JSON.stringify(notification)}`);
       return;
     }
+    await wake(coreTemplate, notification);
+  }
+  async function wake(
+    template: string,
+    notification: CoreNotification | WorkerInterventionNotification,
+    signal?: AbortSignal,
+  ) {
     const clientRequestId = randomUUID();
     try {
-      const receipt = await sendNotification(endpoint, {
-        threadId: launcherId,
-        mode: "queue",
-        clientRequestId,
-        message: wakeTemplate.replace("{{notification}}", () =>
-          JSON.stringify(notification, null, 2),
-        ),
-      });
+      const receipt = await sendNotification(
+        endpoint,
+        {
+          threadId: launcherId,
+          mode: "queue",
+          clientRequestId,
+          message: template.replace("{{notification}}", () =>
+            JSON.stringify(notification, null, 2),
+          ),
+        },
+        signal,
+      );
       if ("code" in receipt)
         throw new Error(`t3_thread_send: ${receipt.message}`);
       if (!isQueuedReceipt(receipt, launcherId))
         throw new Error("T3 did not acknowledge queued Supervisor wake.");
     } catch (error) {
-      console.error(
-        `Supervisor wake ${clientRequestId} to T3 Thread ${launcherId} for Core Run ${runId} failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      const worker =
+        notification.type === "worker_intervention"
+          ? ` (Worker ${notification.threadId}, ${notification.intervention === "native_question" ? notification.requestId : notification.nativeRunId})`
+          : "";
+      if (!signal?.aborted)
+        console.error(
+          `Supervisor wake ${clientRequestId} to T3 Thread ${launcherId} for Core Run ${runId ?? "unknown"}${worker} failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
     }
+  }
+  const report: ReportIntervention = (session, snapshot, intervention) => {
+    if (session.signal.aborted) return;
+    const key = JSON.stringify(intervention);
+    if (session.interventions.has(key)) return;
+    session.interventions.add(key);
+    // A Core submission is Session context, not proof of a request's origin.
+    const delivery = wake(
+      interventionTemplate,
+      {
+        type: "worker_intervention",
+        ...intervention,
+        threadId: session.threadId,
+        threadLink:
+          typeof snapshot.thread.link === "string"
+            ? snapshot.thread.link
+            : null,
+        core: {
+          runId: runId ?? null,
+          worktree: session.cwd,
+          submission: session.latestSubmission ?? null,
+        },
+      },
+      session.signal,
+    );
+    session.wakes.add(delivery);
+    void delivery.finally(() => session.wakes.delete(delivery));
   };
+  return { onCoreNotification, report };
 }
 
 export async function createPlatformAdapter(
@@ -988,7 +1124,7 @@ export async function createPlatformAdapter(
   const launcher = await readThread(endpoint, launcherId);
   const projectId = launcher.projectId;
   const projectRoot = await readProjectRoot(endpoint, projectId);
-  const onCoreNotification = await createCoreNotificationHandler(
+  const { onCoreNotification, report } = await createSupervisorNotifications(
     endpoint,
     launcherId,
   );
@@ -1052,7 +1188,13 @@ export async function createPlatformAdapter(
       await sendWorkerMessage(endpoint, projectId, owned(handle), message);
     },
     async subscribeSessionEvents(handle, onEvent) {
-      return subscribeWorker(endpoint, projectId, owned(handle), onEvent);
+      return subscribeWorker(
+        endpoint,
+        projectId,
+        owned(handle),
+        onEvent,
+        report,
+      );
     },
     async closeSession(handle) {
       if (closed.has(handle)) return;
@@ -1072,9 +1214,7 @@ export async function createPlatformAdapter(
     },
     async dispose() {
       lifetime.abort();
-      await Promise.all(
-        [...sessions.values()].map((session) => session.observation),
-      );
+      await Promise.all([...sessions.values()].map(stopObservation));
       sessions.clear();
     },
   };

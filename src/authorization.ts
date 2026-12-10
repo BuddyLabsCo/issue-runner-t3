@@ -35,6 +35,7 @@ export async function callMcp(
 export async function sendNotification(
   endpoint: string,
   args: Record<string, unknown>,
+  signal?: AbortSignal,
 ) {
   const credential = await requireCredential(endpoint);
   try {
@@ -43,6 +44,7 @@ export async function sendNotification(
       "t3_thread_send",
       args,
       credential,
+      signal,
     );
   } catch (error) {
     if (!(error instanceof TemporaryMcpError)) throw error;
@@ -54,7 +56,7 @@ export async function sendNotification(
       throw new Error(
         "T3 authorization changed; cannot replay Supervisor wake.",
       );
-    return authenticatedCall(endpoint, "t3_thread_send", args, current);
+    return authenticatedCall(endpoint, "t3_thread_send", args, current, signal);
   }
 }
 
