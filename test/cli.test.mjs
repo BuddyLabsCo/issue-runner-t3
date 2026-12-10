@@ -19,11 +19,11 @@ import {
 import { isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { after, before, beforeEach, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import { parse, stringify } from "yaml";
 import { substitute, unauthorized } from "./fixtures/mcp-substitute.mjs";
 
-let root, home, launch, bin, packageRoot;
+let root, bin, packageRoot;
 function windowsPowerShellEnv(overrides) {
   return {
     ...Object.fromEntries(
@@ -84,15 +84,16 @@ before(async () => {
   if (process.platform === "win32")
     await stat(join(root, "install", "issue-runner-t3.cmd"));
 });
-beforeEach(async () => {
-  home = await mkdtemp(join(root, "home-"));
-  launch = await mkdtemp(join(root, "launch-"));
-});
+async function cliFixture() {
+  const home = await mkdtemp(join(root, "home-"));
+  const launch = await mkdtemp(join(root, "launch-"));
+  return { home, launch, cli: runInstalledCli.bind(null, home, launch) };
+}
 after(async () => {
   if (root) await rm(root, { recursive: true, force: true });
 });
 
-function cli(args, options = {}) {
+function runInstalledCli(home, launch, args, options = {}) {
   return new Promise((resolve, reject) => {
     const entry = options.entry ?? bin;
     const viaNode = options.entry || process.platform === "win32";
@@ -112,6 +113,7 @@ function cli(args, options = {}) {
         },
         stdio: [options.control ? "pipe" : "ignore", stdout, "pipe"],
         timeout: options.timeout ?? 30_000,
+        killSignal: "SIGKILL",
       },
     );
     if (typeof stdout === "number") closeSync(stdout);
@@ -133,8 +135,10 @@ function cli(args, options = {}) {
     });
     child.once("error", reject);
     options.control?.(child);
-    child.once("close", (code) => {
+    child.once("close", (code, signal) => {
       try {
+        if (signal === "SIGKILL")
+          throw new Error(`CLI timed out: ${args.join(" ")}`);
         resolve({
           code,
           output:
@@ -148,6 +152,7 @@ function cli(args, options = {}) {
 }
 
 test("installed CLI offers help and version without credentials", async () => {
+  const { cli } = await cliFixture();
   const help = await cli(["--help"]);
   assert.equal(help.code, 0, help.output);
   assert.match(help.output, /auth login/);
@@ -171,7 +176,8 @@ test("installed CLI offers help and version without credentials", async () => {
   );
 });
 
-test("installed credential storage can save and read a private credential", () => {
+test("installed credential storage can save and read a private credential", async () => {
+  const { home } = await cliFixture();
   const credentials = pathToFileURL(
     join(packageRoot, "dist", "credentials.js"),
   ).href;
@@ -219,6 +225,7 @@ test("installed Runner includes its discoverable companion skill", async () => {
 });
 
 test("run refuses missing or blank launcher thread before authorization", async () => {
+  const { cli } = await cliFixture();
   for (const id of [undefined, "", "   "]) {
     const result = await cli(["run", "--project", "demo", "--issue", "42"], {
       env: { T3CODE_THREAD_ID: id },
@@ -238,6 +245,7 @@ const approve = async (url) => {
 };
 
 test("packed Enhancement binds fresh and resumed Tabs and retains only their validated receipts", async () => {
+  const { cli, launch } = await cliFixture();
   const sent = [];
   const reads = [];
   const archived = [];
@@ -350,6 +358,7 @@ test("packed Enhancement binds fresh and resumed Tabs and retains only their val
 });
 
 test("adapter acknowledges delivery without a handoff and rejects malformed archival status", async () => {
+  const { cli, launch } = await cliFixture();
   const history = [];
   let archiveRequests = 0;
   const handoff = join(launch, "handoff.json");
@@ -404,6 +413,7 @@ test("adapter acknowledges delivery without a handoff and rejects malformed arch
 });
 
 test("closure retains ownership across busy work and archive failure, and recognizes confirmed disappearance", async () => {
+  const { cli } = await cliFixture();
   const idle = {
     threadId: "task",
     projectId: "project",
@@ -465,6 +475,7 @@ test("closure retains ownership across busy work and archive failure, and recogn
 });
 
 test("exact resume validates the saved thread before unarchive, rename or input", async () => {
+  const { cli, home, launch } = await cliFixture();
   const original = {
     threadId: "saved-thread",
     projectId: "project",
@@ -640,7 +651,7 @@ test("exact resume validates the saved thread before unarchive, rename or input"
   }
 });
 
-async function gitFixture() {
+async function gitFixture(home, launch) {
   const origin = join(launch, "origin");
   const checkout = join(launch, "checkout");
   const git = (cwd, ...args) =>
@@ -683,7 +694,8 @@ async function assertWorktreeStrategy(strategy, worktree) {
 }
 
 async function coreFixture(aliased = false) {
-  const { checkout, worktree, commit } = await gitFixture();
+  const { home, launch, cli } = await cliFixture();
+  const { checkout, worktree, commit } = await gitFixture(home, launch);
   const project = join(launch, "demo");
   const stateFile = join(launch, "fixture.json");
   const log = join(launch, "run.log");
@@ -739,7 +751,12 @@ async function coreFixture(aliased = false) {
     );
   }
   const alias = join(launch, "package-alias");
-  if (aliased) await symlink(packageRoot, alias, "dir");
+  if (aliased)
+    await symlink(
+      packageRoot,
+      alias,
+      process.platform === "win32" ? "junction" : "dir",
+    );
   const runCli = (control, timeout) =>
     cli(["run", "--project", "demo", "--issue", "42"], {
       entry: aliased ? join(alias, "dist", "cli.js") : undefined,
@@ -753,7 +770,17 @@ async function coreFixture(aliased = false) {
         FIXTURE_STATE: stateFile,
       },
     });
-  return { log, fixture, checkpoint, initialize, runCli, commit };
+  return {
+    home,
+    launch,
+    cli,
+    log,
+    fixture,
+    checkpoint,
+    initialize,
+    runCli,
+    commit,
+  };
 }
 
 const receipt = ["receipt"];
@@ -857,12 +884,11 @@ const scenarios = [
   },
 ];
 
-for (const scenario of scenarios)
-  test(
-    `native task thread: ${scenario.name}`,
-    { skip: process.platform === "win32" && scenario.name !== "normal" },
-    async () => {
-      const { log, fixture, checkpoint, initialize, runCli } =
+// Independent isolated Core runs share only the installed package.
+describe("Core CLI integration", { concurrency: 4 }, () => {
+  for (const scenario of scenarios)
+    test(`native task thread: ${scenario.name}`, async () => {
+      const { home, log, fixture, checkpoint, initialize, runCli } =
         await coreFixture(scenario.aliased);
       const launcher = "launcher-thread";
       const id = "native-task-thread";
@@ -1160,14 +1186,10 @@ for (const scenario of scenarios)
       } finally {
         await server.close();
       }
-    },
-  );
+    });
 
-for (const mode of ["recover-handoff", "recover-enter"])
-  test(
-    `fresh CLI resumes interrupted implementation (${mode})`,
-    { skip: process.platform === "win32" && mode !== "recover-enter" },
-    async () => {
+  for (const mode of ["recover-handoff", "recover-enter"])
+    test(`fresh CLI resumes interrupted implementation (${mode})`, async () => {
       const { log, fixture, checkpoint, initialize, runCli } =
         await coreFixture();
       const launcher = "launcher-thread";
@@ -1392,27 +1414,23 @@ for (const mode of ["recover-handoff", "recover-enter"])
         child?.kill("SIGTERM");
         await server.close();
       }
-    },
-  );
+    });
 
-async function waitForOutput(log, pattern, run) {
-  const deadline = Date.now() + corePhaseTimeout;
-  while (Date.now() < deadline) {
-    if (pattern.test(readFileSync(log, "utf8"))) return;
-    const early = await Promise.race([
-      run,
-      new Promise((resolve) => setTimeout(resolve, 50)),
-    ]);
-    assert.equal(early, undefined, early?.output);
+  async function waitForOutput(log, pattern, run) {
+    const deadline = Date.now() + corePhaseTimeout;
+    while (Date.now() < deadline) {
+      if (pattern.test(readFileSync(log, "utf8"))) return;
+      const early = await Promise.race([
+        run,
+        new Promise((resolve) => setTimeout(resolve, 50)),
+      ]);
+      assert.equal(early, undefined, early?.output);
+    }
+    assert.fail(`No ${pattern} in output: ${readFileSync(log, "utf8")}`);
   }
-  assert.fail(`No ${pattern} in output: ${readFileSync(log, "utf8")}`);
-}
 
-test(
-  "installed Runner loads the packaged guidance template and queues advice in its launcher",
-  { skip: process.platform === "win32" },
-  async () => {
-    const { log, initialize, runCli } = await coreFixture();
+  test("installed Runner loads the packaged guidance template and queues advice in its launcher", async () => {
+    const { launch, log, initialize, runCli } = await coreFixture();
     let child;
     let resolveGuidance;
     const guidance = new Promise((resolve) => {
@@ -1474,22 +1492,18 @@ test(
       child?.kill("SIGTERM");
       await server.close();
     }
-  },
-);
+  });
 
-for (const mode of [
-  "create auth loss",
-  "close auth loss",
-  "lost archive reply",
-  "exit after accepted handoff",
-  "execute auth loss",
-  "submit auth loss",
-])
-  test(
-    `Core recovery: ${mode}`,
-    { skip: process.platform === "win32" },
-    async () => {
-      const { log, fixture, checkpoint, initialize, runCli } =
+  for (const mode of [
+    "create auth loss",
+    "close auth loss",
+    "lost archive reply",
+    "exit after accepted handoff",
+    "execute auth loss",
+    "submit auth loss",
+  ])
+    test(`Core recovery: ${mode}`, async () => {
+      const { cli, log, fixture, checkpoint, initialize, runCli } =
         await coreFixture();
       const marker = "Implement the fixture exactly once.";
       const id = "owned-task";
@@ -1688,13 +1702,9 @@ for (const mode of [
         child?.kill("SIGTERM");
         await server.close();
       }
-    },
-  );
+    });
 
-test(
-  "Core Review fix reopens the implementation thread with its history and updated stage title",
-  { skip: process.platform === "win32" },
-  async () => {
+  test("Core Review fix reopens the implementation thread with its history and updated stage title", async () => {
     const { log, fixture, checkpoint, initialize, runCli, commit } =
       await coreFixture();
     const projectId = "launcher-project";
@@ -1789,7 +1799,9 @@ test(
           assert.equal(thread.title, "issue-42 fix review r1");
           assert.equal(thread.history.length, 2);
           assert.match(thread.history[0], /Implement the fixture/);
-          assert.ok(args.message.includes(saved.reviews[0].findings));
+          assert.ok(
+            args.message.includes(JSON.stringify(saved.reviews[0].findings)),
+          );
           assert.deepEqual(thread.modelSelection, {
             instanceId: "codex-instance",
             model: "fixture-model",
@@ -1824,7 +1836,7 @@ test(
       const run = runCli((process) => {
         child = process;
       });
-      const deadline = Date.now() + 15_000;
+      const deadline = Date.now() + corePhaseTimeout;
       while (!secondReview && Date.now() < deadline) {
         const early = await Promise.race([
           run,
@@ -1843,10 +1855,11 @@ test(
       child?.kill("SIGTERM");
       await server.close();
     }
-  },
-);
+  });
+});
 
 test("custom-only browser login, status, and init use the Core templates and retain the endpoint", async () => {
+  const { cli, home, launch } = await cliFixture();
   const server = await substitute();
   try {
     const initArgs = [
@@ -1947,6 +1960,7 @@ test("custom-only browser login, status, and init use the Core templates and ret
 });
 
 test("missing credentials prevent Core from creating a Project", async () => {
+  const { cli, home, launch } = await cliFixture();
   const result = await cli(["init", "--project", "unauthorized"]);
   assert.notEqual(result.code, 0, result.output);
   assert.match(result.output, /auth login http:\/\/127\.0\.0\.1:3773\/mcp/);
@@ -1961,6 +1975,7 @@ test("missing credentials prevent Core from creating a Project", async () => {
 });
 
 test("init refuses existing child directories and preserves partial Project output", async () => {
+  const { cli, launch } = await cliFixture();
   const server = await substitute();
   try {
     assert.equal(
@@ -2018,6 +2033,7 @@ test("init refuses existing child directories and preserves partial Project outp
 });
 
 test("normalized endpoints share credentials and distinct endpoints are isolated", async () => {
+  const { cli, home } = await cliFixture();
   const a = await substitute();
   const b = await substitute();
   try {
@@ -2044,6 +2060,7 @@ test("normalized endpoints share credentials and distinct endpoints are isolated
 });
 
 test("status refuses non-private credential directories and files without repairing permissions", async () => {
+  const { cli, home } = await cliFixture();
   const server = await substitute();
   try {
     assert.equal(
@@ -2107,6 +2124,7 @@ test("status refuses non-private credential directories and files without repair
 });
 
 test("status and the command gate report rejected, insufficient, expired, and unreachable access without leaking tokens", async () => {
+  const { cli, home, launch } = await cliFixture();
   const server = await substitute();
   try {
     const project = join(launch, "custom");
@@ -2199,6 +2217,7 @@ test("status and the command gate report rejected, insufficient, expired, and un
 });
 
 test("the browser callback rejects an incorrect state and does not save a denied grant", async () => {
+  const { cli, home } = await cliFixture();
   const server = await substitute();
   try {
     const deny = await cli(["auth", "login", server.endpoint], {
@@ -2225,6 +2244,7 @@ test("the browser callback rejects an incorrect state and does not save a denied
 });
 
 test("a stalled MCP initialization notification times out before status or init can hang", async () => {
+  const { cli, launch } = await cliFixture();
   const server = await substitute();
   try {
     assert.equal(

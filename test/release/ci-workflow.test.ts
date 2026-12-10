@@ -167,6 +167,13 @@ await test("Release PRs retain Ubuntu and Windows CI before merge", () => {
     { run: "npm run build" },
     { run: "npm test" },
   ]);
+  const manifest = JSON.parse(
+    readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+  ) as { scripts: Record<string, string> };
+  assert.equal(
+    manifest.scripts.test,
+    'npm run build && node --test --test-reporter=spec --test-reporter=./test/fixtures/required-tests-reporter.mjs --test-reporter-destination=stdout --test-reporter-destination=stderr "test/**/*.test.*"',
+  );
 });
 
 await test("publication builds and packs once without repeating CI or candidate acceptance", () => {

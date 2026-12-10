@@ -21,7 +21,14 @@ const releaseScripts = fileURLToPath(
 
 // The release scripts replace `gh` and `npm` with POSIX shims on PATH, so these
 // cases run where an extensionless executable is invoked directly.
-export const posixTest = process.platform === "win32" ? test.skip : test;
+export const posixTest = (name: string, fn: test.TestFn) =>
+  test(
+    name,
+    {
+      skip: process.platform === "win32" && "POSIX-only release command shims",
+    },
+    fn,
+  );
 
 export interface CommandCall {
   command: string;

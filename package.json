@@ -21,7 +21,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit && tsc --project tsconfig.release.json",
     "prepack": "npm run build",
-    "test": "npm run build && node --test \"test/**/*.test.*\"",
+    "test": "npm run build && node --test --test-reporter=spec --test-reporter=./test/fixtures/required-tests-reporter.mjs --test-reporter-destination=stdout --test-reporter-destination=stderr \"test/**/*.test.*\"",
     "check": "npm run format:check && npm run lint && npm run typecheck",
     "format": "prettier --write \"**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}\" --no-error-on-unmatched-pattern",
     "format:check": "prettier --check \"**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}\" --no-error-on-unmatched-pattern",
