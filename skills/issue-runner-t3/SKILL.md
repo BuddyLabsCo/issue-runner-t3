@@ -35,18 +35,19 @@ If a required parameter is missing, ambiguous, or invalid, resolve it before `in
 ## `$issue-runner-t3 init`
 
 1. If `<launchDirectory>/<projectKey>/config.yaml` exists, provide clickable absolute file links in the chat for `config.yaml` and each existing User Prompt (`prompts/implement.md`, `prompts/review.md`, `prompts/documentation.md`). Report any missing User Prompts and stop without modifying existing files.
-2. Run `issue-runner-t3 init --project <projectKey>` from `launchDirectory`, passing `--mcp-url <mcpUrl>` for a nondefault endpoint. If initialization fails, report the error and stop. Leave all files as they are.
+2. Run `issue-runner-t3 init --project <projectKey>` from `launchDirectory`. If initialization fails, report the error and stop. Leave all files as they are.
 3. Fill in `config.yaml` using the prepared parameters. Leave all other defaults and comments unchanged.
    ```yaml
    repository: <repository>
    checkout: <checkout>
    issueLabel: ""
+   platformAdapter:
+     mcpUrl: <mcpUrl>
    tracker:
      reservationLabel: t3:reserved
    ```
    Apply the following to all five profiles under `agents` (`implement`, `review`, `ciRepair`, `conflictRepair`, `documentation`):
    ```yaml
-   agent: t3
    start: <agentStart>
    resume: 't3 resume {sessionref}'
    ```

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { openSync, closeSync, readFileSync } from "node:fs";
 import {
   chmod,
@@ -19,9 +18,11 @@ import {
 import { isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { after, before, describe, test } from "node:test";
+import { after, before, test } from "node:test";
 import { parse, stringify } from "yaml";
-import { substitute, unauthorized } from "./fixtures/mcp-substitute.mjs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { substitute } from "./fixtures/mcp-substitute.mjs";
 
 let root, bin, packageRoot;
 function windowsPowerShellEnv(overrides) {
@@ -43,36 +44,49 @@ before(async () => {
   for (const key of Object.keys(env))
     if (key.toLowerCase() === "npm_config_allow_scripts") delete env[key];
   const options = { env, encoding: "utf8" };
-  const npm = (args) =>
+  const npm = (args, overrides = {}) =>
     process.env.npm_execpath
-      ? execFileSync(
-          process.execPath,
-          [process.env.npm_execpath, ...args],
-          options,
-        )
+      ? execFileSync(process.execPath, [process.env.npm_execpath, ...args], {
+          ...options,
+          ...overrides,
+        })
       : execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", args, {
           ...options,
+          ...overrides,
           shell: process.platform === "win32",
         });
   const [pack] = JSON.parse(
     npm(["pack", "--ignore-scripts", "--json", "--pack-destination", root]),
   );
   assert.equal(pack.filename, `issue-runner-agent-t3-${pack.version}.tgz`);
-  npm([
-    "install",
-    "--global",
-    // npm ci can cache tarballs without caching dependency metadata.
-    "--prefer-offline",
-    "--ignore-scripts",
-    "--no-audit",
-    "--no-fund",
-    "--prefix",
-    join(root, "install"),
-    join(root, pack.filename),
-  ]);
+  const installHome = await mkdtemp(join(root, "install-home-"));
+  const installLaunch = await mkdtemp(join(root, "install-launch-"));
+  const prefix = join(installHome, "install");
+  npm(
+    [
+      "install",
+      "--global",
+      // npm ci can cache tarballs without caching dependency metadata.
+      "--prefer-offline",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      "--prefix",
+      prefix,
+      join(root, pack.filename),
+    ],
+    {
+      cwd: installLaunch,
+      env: {
+        ...env,
+        HOME: installHome,
+        USERPROFILE: installHome,
+        npm_config_cache: npm(["config", "get", "cache"]).trim(),
+      },
+    },
+  );
   packageRoot = join(
-    root,
-    "install",
+    prefix,
     ...(process.platform === "win32" ? [] : ["lib"]),
     "node_modules",
     "issue-runner-agent-t3",
@@ -80,9 +94,9 @@ before(async () => {
   bin =
     process.platform === "win32"
       ? join(packageRoot, "dist", "cli.js")
-      : join(root, "install", "bin", "issue-runner-t3");
+      : join(prefix, "bin", "issue-runner-t3");
   if (process.platform === "win32")
-    await stat(join(root, "install", "issue-runner-t3.cmd"));
+    await stat(join(prefix, "issue-runner-t3.cmd"));
 });
 async function cliFixture() {
   const home = await mkdtemp(join(root, "home-"));
@@ -108,7 +122,7 @@ function runInstalledCli(home, launch, args, options = {}) {
           HOME: home,
           USERPROFILE: home,
           BROWSER: process.execPath,
-          T3CODE_THREAD_ID: "",
+          T3CODE_THREAD_ID: options.entry ? "launcher" : "",
           ...options.env,
         },
         stdio: [options.control ? "pipe" : "ignore", stdout, "pipe"],
@@ -157,6 +171,18 @@ test("installed CLI offers help and version without credentials", async () => {
   assert.equal(help.code, 0, help.output);
   assert.match(help.output, /auth login/);
   assert.match(help.output, /init --project/);
+  assert.match(help.output, /\bmcp\b/);
+  assert.match(help.output, /run --project/);
+  const runHelp = await cli(["run", "--help"]);
+  assert.equal(runHelp.code, 0, runHelp.output);
+  assert.match(runHelp.output, /--parent <number>/);
+  assert.match(runHelp.output, /--issue \[<number>\]/);
+  assert.match(runHelp.output, /--document/);
+  assert.match(runHelp.output, /--no-auto-merge/);
+  const initHelp = await cli(["init", "--help"]);
+  assert.equal(initHelp.code, 0, initHelp.output);
+  assert.match(initHelp.output, /init --project <project-key>/);
+  assert.match(initHelp.output, /prompts\/implement\.md/);
   const authHelp = await cli(["auth", "--help"]);
   assert.equal(authHelp.code, 0);
   assert.match(
@@ -169,11 +195,77 @@ test("installed CLI offers help and version without credentials", async () => {
     await readFile(join(packageRoot, "package.json"), "utf8"),
   );
   assert.equal(manifest.name, "issue-runner-agent-t3");
+  assert.equal(manifest.dependencies["issue-runner-core"], "2.0.0");
   assert.deepEqual(manifest.bin, { "issue-runner-t3": "dist/cli.js" });
   assert.equal(
     version.output.trim(),
     `issue-runner-t3 ${manifest.version} (core ${manifest.dependencies["issue-runner-core"]})`,
   );
+});
+
+function coreMcp(home, launch) {
+  // Launch Node directly on Windows to avoid stdio timeouts through the cmd shim.
+  const windows = process.platform === "win32";
+  const transport = new StdioClientTransport({
+    command: windows ? process.execPath : bin,
+    args: windows ? [bin, "mcp"] : ["mcp"],
+    cwd: launch,
+    // Core launches Windows PowerShell for registry ACL checks.
+    env: {
+      ...(windows ? windowsPowerShellEnv({}) : {}),
+      HOME: home,
+      USERPROFILE: home,
+      T3CODE_THREAD_ID: "",
+    },
+    stderr: "pipe",
+  });
+  let stderr = "";
+  transport.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const client = new Client({ name: "packed-cli-test", version: "1" });
+  const tool = async (name, args = {}) => {
+    try {
+      return await client.callTool({ name, arguments: args }, undefined, {
+        // Core may retry a timed-out Windows ACL batch before loopback I/O.
+        timeout: windows ? 35_000 : 10_000,
+      });
+    } catch (error) {
+      throw new Error(`Core MCP ${name} failed: ${stderr}`, { cause: error });
+    }
+  };
+  return { client, transport, tool, stderr: () => stderr };
+}
+
+test("installed Core MCP lists Runs without a Project, Supervisor or credentials", async () => {
+  const { home, launch, cli } = await cliFixture();
+  const { client, transport, tool, stderr } = coreMcp(home, launch);
+  try {
+    await client.connect(transport, { timeout: 10_000 });
+    const { tools } = await client.listTools({}, { timeout: 10_000 });
+    assert.deepEqual(tools.map(({ name }) => name).sort(), [
+      "endRun",
+      "getRunStatus",
+      "listRuns",
+      "respondToPause",
+    ]);
+    const result = await tool("listRuns");
+    assert.notEqual(result.isError, true);
+    assert.deepEqual(result.structuredContent, { runs: [] });
+    assert.equal(stderr(), "");
+    const missing = await tool("getRunStatus", { runId: "not-a-run" });
+    assert.equal(missing.isError, true);
+    assert.equal(missing.structuredContent.code, "RUN_NOT_FOUND");
+    assert.deepEqual(await readdir(launch), []);
+    await assert.rejects(stat(join(home, ".issue-runner-t3")), {
+      code: "ENOENT",
+    });
+  } finally {
+    await client.close();
+  }
+  const invalid = await cli(["mcp", "--project", "demo"]);
+  assert.notEqual(invalid.code, 0);
+  assert.match(invalid.output, /usage: issue-runner-t3 mcp/);
 });
 
 test("installed credential storage can save and read a private credential", async () => {
@@ -224,8 +316,21 @@ test("installed Runner includes its discoverable companion skill", async () => {
   );
 });
 
+async function initProject(cli, launch, key = "demo", endpoint) {
+  const result = await cli(["init", "--project", key]);
+  assert.equal(result.code, 0, result.output);
+  const configPath = join(launch, key, "config.yaml");
+  const config = parse(await readFile(configPath, "utf8"));
+  if (endpoint !== undefined) {
+    config.platformAdapter.mcpUrl = endpoint;
+    await writeFile(configPath, stringify(config));
+  }
+  return config;
+}
+
 test("run refuses missing or blank launcher thread before authorization", async () => {
-  const { cli } = await cliFixture();
+  const { cli, launch } = await cliFixture();
+  await initProject(cli, launch);
   for (const id of [undefined, "", "   "]) {
     const result = await cli(["run", "--project", "demo", "--issue", "42"], {
       env: { T3CODE_THREAD_ID: id },
@@ -239,123 +344,48 @@ test("run refuses missing or blank launcher thread before authorization", async 
   }
 });
 
+test("Core validates Run selector and merge flag restrictions before Adapter initialization", async () => {
+  const { cli, launch } = await cliFixture();
+  const base = ["run", "--project", "demo"];
+  for (const [args, expected] of [
+    [[], /Exactly one of --parent, --issue, or --document is required/],
+    [["--parent", "42", "--issue", "2"], /Exactly one of/],
+    [["--parent", "42", "--no-auto-merge"], /auto-merge flags require/],
+    [["--issue", "--no-auto-merge"], /auto-merge flags require/],
+    [
+      ["--issue", "42", "--auto-merge", "--no-auto-merge"],
+      /mutually exclusive/,
+    ],
+  ]) {
+    const result = await cli([...base, ...args]);
+    assert.notEqual(result.code, 0, result.output);
+    assert.match(result.output, expected);
+  }
+  const config = await initProject(cli, launch);
+  const noList = await cli([...base, "--issue"]);
+  assert.notEqual(noList.code, 0, noList.output);
+  assert.match(noList.output, /issueList must not be empty/);
+  config.issueList = [42];
+  await writeFile(join(launch, "demo", "config.yaml"), stringify(config));
+  for (const args of [
+    ["--parent", "42"],
+    ["--issue", "42"],
+    ["--issue"],
+    ["--document", "--no-auto-merge"],
+  ]) {
+    const result = await cli([...base, ...args]);
+    assert.notEqual(result.code, 0);
+    assert.match(
+      result.output,
+      /Start issue-runner-t3 from a T3 Code integrated terminal/,
+    );
+  }
+});
+
 const approve = async (url) => {
   const response = await fetch(url);
   assert.equal(response.status, 200);
 };
-
-test("packed Enhancement binds fresh and resumed Tabs and retains only their validated receipts", async () => {
-  const { cli, launch } = await cliFixture();
-  const sent = [];
-  const reads = [];
-  const archived = [];
-  const server = await substitute((name, args) => {
-    if (name === "t3_thread_read") {
-      if (args.view !== "messages") reads.push(args.threadId);
-      return {
-        thread: {
-          threadId: args.threadId,
-          projectId: "project",
-          worktreePath: launch,
-          activeRunId: null,
-          status: "completed",
-          latestRunId: null,
-          archived: false,
-          title: "resumed",
-        },
-        recentRuns: [],
-        items: [],
-        earlierPosition: null,
-      };
-    }
-    if (name === "t3_queue") return { items: [], nextCursor: null };
-    if (name === "t3_thread_launch")
-      return { threadId: "fresh-thread", projectId: "project", runId: null };
-    if (name === "t3_thread_send") {
-      sent.push(args);
-      const attempts = sent.filter(({ message }) => message === args.message);
-      if (args.message === "retry" && attempts.length === 1)
-        return {
-          threadId: "saved-thread",
-          runId: "wrong-run",
-          messageId: "wrong-message",
-        };
-      if (args.message === "rejected") {
-        return [
-          {
-            threadId: "fresh-thread",
-            runId: "wrong-run",
-            messageId: "wrong-message",
-          },
-          { threadId: "saved-thread", runId: " ", messageId: "wrong-message" },
-          { threadId: "saved-thread", runId: "wrong-run", messageId: " " },
-        ][attempts.length - 1];
-      }
-      const prefix = args.threadId === "fresh-thread" ? "fresh" : "saved";
-      const sequence = args.message === "retry" ? 2 : 1;
-      return {
-        threadId: args.threadId,
-        runId: `${prefix}-run-${sequence}`,
-        messageId: `${prefix}-message-${sequence}`,
-        status: "queued",
-        delivery: "queued",
-      };
-    }
-    if (name === "t3_thread_organize") {
-      archived.push(args);
-      return { sequence: 1 };
-    }
-    assert.fail(`Unexpected T3 tool ${name}`);
-  });
-  try {
-    assert.equal(
-      (await cli(["auth", "login", server.endpoint], { approve })).code,
-      0,
-    );
-    const entry = join(
-      root,
-      "install",
-      ...(process.platform === "win32" ? [] : ["lib"]),
-      "enhancement-check.mjs",
-    );
-    await copyFile(
-      new URL("./fixtures/enhancement-check.mjs", import.meta.url),
-      entry,
-    );
-    const result = await cli([server.endpoint], { entry, timeout: 90_000 });
-    assert.equal(result.code, 0, result.output);
-    assert.deepEqual(reads, [
-      "launcher",
-      "saved-thread",
-      "saved-thread",
-      "fresh-thread",
-      "fresh-thread",
-    ]);
-    assert.deepEqual(archived, [
-      { threadId: "fresh-thread", action: "archive" },
-    ]);
-    assert.deepEqual(
-      sent.map(({ threadId, message }) => [threadId, message]),
-      [
-        ["fresh-thread", "Assignment"],
-        ["saved-thread", "continue"],
-        ["fresh-thread", "retry"],
-        ["fresh-thread", "retry"],
-        ["saved-thread", "rejected"],
-        ["saved-thread", "rejected"],
-        ["saved-thread", "rejected"],
-      ],
-    );
-    const ids = sent.map(({ clientRequestId }) => clientRequestId);
-    assert.ok(ids.every((id) => /^[0-9a-f-]{36}$/.test(id)));
-    assert.equal(new Set(ids).size, 4);
-    assert.equal(ids[2], ids[3]);
-    assert.equal(ids[4], ids[5]);
-    assert.equal(ids[4], ids[6]);
-  } finally {
-    await server.close();
-  }
-});
 
 test("adapter acknowledges delivery without a handoff and rejects malformed archival status", async () => {
   const { cli, launch } = await cliFixture();
@@ -378,6 +408,7 @@ test("adapter acknowledges delivery without a handoff and rejects malformed arch
     if (name === "t3_thread_send") {
       history.push(args.message);
       assert.equal(args.threadId, "task");
+      assert.equal(args.clientRequestId, "core-message");
       return {
         threadId: "task",
         messageId: "message",
@@ -407,6 +438,67 @@ test("adapter acknowledges delivery without a handoff and rejects malformed arch
     assert.deepEqual(history, [`Handoff path: ${handoff}`]);
     assert.equal(archiveRequests, 0);
     await assert.rejects(stat(handoff), { code: "ENOENT" });
+  } finally {
+    await server.close();
+  }
+});
+
+test("Adapter rejects uncertain Worker receipts without replay", async () => {
+  const { cli } = await cliFixture();
+  let mode,
+    launches = 0,
+    sends = 0;
+  const server = await substitute((name, args) => {
+    if (name === "t3_thread_read")
+      return { thread: { threadId: "launcher", projectId: "project" } };
+    if (name === "t3_thread_launch") {
+      launches++;
+      if (mode === "wrong-project")
+        return { threadId: "task", projectId: "wrong", runId: null };
+      if (mode === "malformed-thread")
+        return {
+          threadId: "task\n\u001b[31m",
+          projectId: "wrong",
+          runId: null,
+        };
+      if (mode === "credential-thread")
+        return { threadId: server.token, projectId: "wrong", runId: null };
+      if (mode === "lost-launch") return undefined;
+      return { threadId: "task", projectId: "project", runId: null };
+    }
+    if (name === "t3_thread_send") {
+      sends++;
+      assert.equal(args.clientRequestId, "core-message");
+      if (mode === "lost-send") return undefined;
+      return { threadId: "other-thread", messageId: "message", runId: "run" };
+    }
+    assert.fail(`Unexpected T3 tool ${name}`);
+  });
+  try {
+    assert.equal(
+      (await cli(["auth", "login", server.endpoint], { approve })).code,
+      0,
+    );
+    for (const scenario of [
+      "wrong-project",
+      "malformed-thread",
+      "credential-thread",
+      "lost-launch",
+      "wrong-thread",
+      "lost-send",
+    ]) {
+      mode = scenario;
+      launches = 0;
+      sends = 0;
+      const result = await cli([server.endpoint, scenario], {
+        entry: fileURLToPath(
+          new URL("./fixtures/receipt-check.mjs", import.meta.url),
+        ),
+      });
+      assert.equal(result.code, 0, result.output);
+      assert.equal(launches, 1);
+      assert.equal(sends, ["wrong-thread", "lost-send"].includes(mode) ? 1 : 0);
+    }
   } finally {
     await server.close();
   }
@@ -675,13 +767,7 @@ async function gitFixture(home, launch) {
       ?.slice("worktree ".length);
     return path && resolve(path);
   };
-  const commit = async (worktree, message) => {
-    await writeFile(join(worktree, "fixture.txt"), message);
-    git(worktree, "add", "fixture.txt");
-    git(worktree, "commit", "-m", message);
-    return { sha: git(worktree, "rev-parse", "HEAD"), message };
-  };
-  return { checkout, worktree, commit };
+  return { checkout, worktree };
 }
 
 async function assertWorktreeStrategy(strategy, worktree) {
@@ -693,36 +779,89 @@ async function assertWorktreeStrategy(strategy, worktree) {
   );
 }
 
-async function coreFixture(aliased = false) {
+test("installed Core MCP discovers a Run and exits it after verified Handoff", async () => {
   const { home, launch, cli } = await cliFixture();
-  const { checkout, worktree, commit } = await gitFixture(home, launch);
-  const project = join(launch, "demo");
+  const { checkout, worktree } = await gitFixture(home, launch);
   const stateFile = join(launch, "fixture.json");
+  const gh = join(launch, "gh.mjs");
   const log = join(launch, "run.log");
   await writeFile(stateFile, "{}");
-  const dest = join(launch, "gh.mjs");
-  await copyFile(new URL("./fixtures/core-command.mjs", import.meta.url), dest);
-  const fixture = async () => ({
-    ...JSON.parse(await readFile(stateFile, "utf8")),
-    worktree: worktree(),
+  await copyFile(new URL("./fixtures/core-command.mjs", import.meta.url), gh);
+  let launched = false,
+    sent = false,
+    archived = false;
+  const server = await substitute(async (name, args) => {
+    if (name === "t3_thread_read") {
+      assert.ok(["launcher", "worker"].includes(args.threadId));
+      return {
+        thread: {
+          threadId: args.threadId,
+          projectId: "project",
+          activeRunId: null,
+          status: "completed",
+          archived,
+        },
+      };
+    }
+    if (name === "t3_thread_launch") {
+      assert.equal(launched, false);
+      assert.equal(args.projectId, "project");
+      assert.equal(args.title, "issue-42 implement");
+      assert.deepEqual(args.modelSelection, {
+        instanceId: "codex",
+        model: "fixture",
+      });
+      await assertWorktreeStrategy(args.workspaceStrategy, worktree());
+      assert.ok(!("message" in args));
+      launched = true;
+      return { threadId: "worker", projectId: "project", runId: null };
+    }
+    if (name === "t3_thread_send") {
+      assert.equal(sent, false);
+      assert.equal(args.threadId, "worker");
+      assert.equal(args.mode, "queue");
+      assert.match(args.clientRequestId, /^[0-9a-f-]{36}$/);
+      assert.match(args.message, /Issue Runner fixture/);
+      const handoff = JSON.parse(args.message.match(/Handoff path: (.+)/)[1]);
+      assert.ok(isAbsolute(handoff));
+      await writeFile(
+        `${handoff}.tmp`,
+        JSON.stringify({
+          outcome: "no_change",
+          summary: "Fixture already satisfied.",
+          commits: [],
+          findings_file: null,
+          pr_title: "Fixture",
+          pr_body: "Closes #42",
+        }),
+      );
+      await rename(`${handoff}.tmp`, handoff);
+      sent = true;
+      return {
+        threadId: "worker",
+        messageId: "native-message",
+        runId: "native-run",
+      };
+    }
+    if (name === "t3_queue") return { items: [], nextCursor: null };
+    if (name === "t3_thread_organize") {
+      assert.deepEqual(args, { threadId: "worker", action: "archive" });
+      assert.equal(sent, true);
+      archived = true;
+      return { sequence: 1 };
+    }
+    assert.fail(`Unexpected T3 tool ${name}`);
   });
-  const checkpoint = async () => {
-    const dir = join(project, "recovery");
-    const file = (await readdir(dir)).find((name) => name.endsWith("-42.json"));
-    return JSON.parse(await readFile(join(dir, file), "utf8"));
-  };
-  async function initialize(endpoint, review, marker) {
-    assert.equal((await cli(["auth", "login", endpoint], { approve })).code, 0);
+  const { client, transport, tool } = coreMcp(home, launch);
+  let child, run;
+  try {
     assert.equal(
-      (await cli(["init", "--project", "demo", "--mcp-url", endpoint])).code,
+      (await cli(["auth", "login", server.endpoint], { approve })).code,
       0,
     );
-    const configPath = join(project, "config.yaml");
-    const config = parse(await readFile(configPath, "utf8"));
+    const config = await initProject(cli, launch, "demo", server.endpoint);
     const agent = {
-      agent: "t3",
-      start:
-        "t3 start --provider codex-instance --model fixture-model --option reasoningEffort=high",
+      start: "t3 start --provider codex --model fixture",
       resume: "t3 resume {sessionref}",
     };
     Object.assign(config, {
@@ -730,1152 +869,84 @@ async function coreFixture(aliased = false) {
       checkout,
       issueLabel: "",
       operationRetry: 0,
-      workflow: { review, maxReviewRounds: 2 },
+      workflow: { review: false },
       tracker: { reservationLabel: "fixture:reserved" },
-      agents: {
-        implement: agent,
-        review: agent,
-        ciRepair: agent,
-        conflictRepair: agent,
-      },
+      agents: { implement: agent, ciRepair: agent, conflictRepair: agent },
     });
-    // A fallback to Core's base startup delay must not pass these tests.
-    config.terminalPlugins.agentStartDelay = 120;
-    config.terminalPlugins.enhancements = { retryLimit: 0 };
-    config.terminalPlugins.pauseGuidance = false;
-    await writeFile(configPath, stringify(config));
-    await writeFile(join(project, "prompts", "implement.md"), marker);
+    await writeFile(join(launch, "demo", "config.yaml"), stringify(config));
     await writeFile(
-      join(project, "prompts", "review.md"),
-      "Review the fixture.",
+      join(launch, "demo", "prompts", "implement.md"),
+      "Issue Runner fixture",
     );
-  }
-  const alias = join(launch, "package-alias");
-  if (aliased)
-    await symlink(
-      packageRoot,
-      alias,
-      process.platform === "win32" ? "junction" : "dir",
-    );
-  const runCli = (control, timeout) =>
-    cli(["run", "--project", "demo", "--issue", "42"], {
-      entry: aliased ? join(alias, "dist", "cli.js") : undefined,
+    await client.connect(transport, { timeout: 10_000 });
+    assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
+    run = cli(["run", "--project", "demo", "--issue", "42"], {
       log,
-      control,
-      timeout: process.platform === "win32" ? 90_000 : timeout,
+      control: (process) => {
+        child = process;
+      },
+      timeout: 90_000,
       env: {
-        T3CODE_THREAD_ID: "launcher-thread",
-        NODE_OPTIONS: `--import=${new URL("./fixtures/core-command-preload.mjs", import.meta.url).href}${aliased ? " --preserve-symlinks --preserve-symlinks-main" : ""}`,
-        FIXTURE_GH_ENTRY: dest,
+        T3CODE_THREAD_ID: "launcher",
+        NODE_OPTIONS: `--import=${new URL("./fixtures/core-command-preload.mjs", import.meta.url).href}`,
+        FIXTURE_GH_ENTRY: gh,
         FIXTURE_STATE: stateFile,
       },
     });
-  return {
-    home,
-    launch,
-    cli,
-    log,
-    fixture,
-    checkpoint,
-    initialize,
-    runCli,
-    commit,
-  };
-}
-
-const receipt = ["receipt"];
-const corePhaseTimeout = process.platform === "win32" ? 60_000 : 15_000;
-const lostReplies = ["drop", "malformed", "receipt"];
-const exhausted = ["drop", "drop", "drop"];
-const retryExhausted = /Retry budget exhausted after 3 attempts/;
-const signInWarning = /signing in again changes the deduplication scope/;
-const scenarios = [
-  { name: "normal", launch: receipt, send: receipt, threads: 1, messages: 1 },
-  {
-    name: "aliased CLI path",
-    launch: receipt,
-    send: receipt,
-    threads: 1,
-    messages: 1,
-    aliased: true,
-  },
-  {
-    name: "reject launch",
-    launch: ["reject"],
-    send: [],
-    threads: 0,
-    messages: 0,
-    errors: [/worktreePath must be one of the project's git worktrees/],
-  },
-  {
-    name: "lost replies",
-    launch: lostReplies,
-    send: lostReplies,
-    threads: 1,
-    messages: 1,
-    rotateCredential: true,
-  },
-  {
-    name: "reject send",
-    launch: receipt,
-    send: ["reject"],
-    threads: 1,
-    messages: 0,
-    errors: [/Thread cannot receive messages/],
-  },
-  {
-    name: "exhaust launch",
-    launch: exhausted,
-    send: [],
-    threads: 1,
-    messages: 0,
-    errors: [
-      retryExhausted,
-      signInWarning,
-      /idle T3 task thread may already exist/,
-    ],
-  },
-  {
-    name: "exhaust send",
-    launch: receipt,
-    send: ["drop", "drop", "orchestration_error"],
-    threads: 1,
-    messages: 1,
-    errors: [
-      retryExhausted,
-      signInWarning,
-      /Accepted without a durable projection/,
-      /prompt may already have reached T3 thread native-task-thread/,
-    ],
-  },
-  {
-    name: "reject invalid send identities",
-    launch: receipt,
-    send: ["wrong-thread", "blank-run", "blank-message"],
-    threads: 1,
-    messages: 1,
-    errors: [retryExhausted, signInWarning],
-  },
-  {
-    name: "thread missing after lost send reply",
-    launch: receipt,
-    send: ["drop", "not_found"],
-    threads: 1,
-    messages: 1,
-    errors: [
-      /Thread not found/,
-      signInWarning,
-      /prompt may already have reached T3 thread native-task-thread/,
-    ],
-  },
-  {
-    name: "orchestration error on launch",
-    launch: ["orchestration_error", "receipt"],
-    send: receipt,
-    threads: 1,
-    messages: 1,
-  },
-  {
-    name: "orchestration error on send",
-    launch: receipt,
-    send: ["orchestration_error", "receipt"],
-    threads: 1,
-    messages: 1,
-  },
-];
-
-// Independent isolated Core runs share only the installed package.
-describe("Core CLI integration", { concurrency: 4 }, () => {
-  for (const scenario of scenarios)
-    test(`native task thread: ${scenario.name}`, async () => {
-      const { home, log, fixture, checkpoint, initialize, runCli } =
-        await coreFixture(scenario.aliased);
-      const launcher = "launcher-thread";
-      const id = "native-task-thread";
-      const projectId = "launcher-project";
-      const marker = "Entire user prompt.\n\nSecond line with Unicode: 雪.";
-      const history = [];
-      let launched,
-        archived = false,
-        pending,
-        delivered,
-        accepted,
-        launcherReads;
-      const attempts = { t3_thread_launch: [], t3_thread_send: [] };
-      const replies = {
-        t3_thread_launch: scenario.launch,
-        t3_thread_send: scenario.send,
-      };
-      const receipts = new Map();
-      const plannedReply = (reply, receipt) => {
-        switch (reply) {
-          case "drop":
-            return undefined;
-          case "malformed":
-            return {};
-          case "wrong-thread":
-            return { ...receipt, threadId: "another-thread" };
-          case "blank-run":
-            return { ...receipt, runId: " " };
-          case "blank-message":
-            return { ...receipt, messageId: " " };
-          case "not_found":
-            return { code: "thread_not_found", message: "Thread not found" };
-          case "orchestration_error":
-            return {
-              _tag: "OrchestratorMcpFailure",
-              code: "orchestration_error",
-              message: "Accepted without a durable projection.",
-            };
-          case "receipt":
-            return receipt;
-          default:
-            assert.fail(`Unexpected reply ${reply}`);
-        }
-      };
-      const assertRetryIdentity = () => {
-        const ids = new Set();
-        for (const calls of Object.values(attempts)) {
-          if (!calls.length) continue;
-          const first = calls[0];
-          assert.match(first.args.clientRequestId, /^[0-9a-f-]{36}$/);
-          assert.ok(
-            !ids.has(first.args.clientRequestId),
-            "Every logical operation needs a fresh request ID",
-          );
-          ids.add(first.args.clientRequestId);
-          for (let i = 1; i < calls.length; i++) {
-            assert.deepEqual(calls[i].args, first.args);
-            assert.equal(calls[i].authorization, first.authorization);
-            assert.ok(
-              calls[i].time - calls[i - 1].time >= 5000,
-              "Retry must wait five seconds",
-            );
-          }
-        }
-      };
-      // Model a new sign-in replacing the saved credential while a logical operation is in flight.
-      const replaceCredential = async () => {
-        const store = join(home, ".issue-runner-t3");
-        const [file] = await readdir(store);
-        const path = join(store, file);
-        const credential = JSON.parse(await readFile(path, "utf8"));
-        const accessToken = `replacement-${randomUUID()}`;
-        server.state.authorizations.add(`Bearer ${accessToken}`);
-        await writeFile(path, JSON.stringify({ ...credential, accessToken }));
-      };
-      const server = await substitute(async (name, args, authorization) => {
-        const requestKey = `${authorization}:${args.clientRequestId}`;
-        let reply;
-        if (name in attempts) {
-          const calls = attempts[name];
-          reply = replies[name][calls.length];
-          calls.push({ args, authorization, time: performance.now() });
-          assert.ok(reply, `Unexpected ${name} attempt ${calls.length}`);
-          if (receipts.has(requestKey))
-            return plannedReply(reply, receipts.get(requestKey));
-        }
-        const recordReceipt = async (receipt) => {
-          receipts.set(requestKey, receipt);
-          if (scenario.rotateCredential) await replaceCredential();
-          return plannedReply(reply, receipt);
-        };
-        if (name === "t3_thread_read") {
-          if (args.threadId === launcher) {
-            launcherReads = server.state.reads;
-            return { thread: { threadId: launcher, projectId } };
-          }
-          assert.equal(args.threadId, id);
-          return {
-            thread: {
-              threadId: id,
-              projectId,
-              archived,
-              activeRunId: null,
-              status: "completed",
-            },
-            recentRuns: [],
-            items: history,
-          };
-        }
-        if (name === "t3_thread_launch") {
-          assert.equal(launched, undefined);
-          assert.ok(
-            server.state.reads > launcherReads,
-            "Tab creation must authorize after launcher resolution",
-          );
-          assert.equal(args.projectId, projectId);
-          assert.equal(args.title, "issue-42 implement");
-          assert.deepEqual(args.modelSelection, {
-            instanceId: "codex-instance",
-            model: "fixture-model",
-            options: [{ id: "reasoningEffort", value: "high" }],
-          });
-          await assertWorktreeStrategy(
-            args.workspaceStrategy,
-            (await fixture()).worktree,
-          );
-          assert.ok(!("message" in args));
-          launched = args;
-          if (reply === "reject")
-            return {
-              _tag: "OrchestratorMcpFailure",
-              code: "invalid_request",
-              message: `worktreePath must be one of the project's git worktrees. ${server.token}`,
-            };
-          return recordReceipt({
-            threadId: id,
-            projectId,
-            modelSelection: args.modelSelection,
-            runId: null,
-            status: null,
-          });
-        }
-        if (name === "t3_thread_send") {
-          const liveOutput = readFileSync(log, "utf8");
-          assert.equal(args.threadId, id);
-          assert.equal(history.length, 0);
-          const saved = await checkpoint();
-          assert.equal(saved.roles.implement.sessionid, id);
-          assert.equal(saved.phase, "implementing");
-          assert.ok(
-            liveOutput.includes(
-              `Issue #42 implement sessionid=${id} handoff=${saved.invocation.path}`,
-            ),
-            liveOutput,
-          );
-          const template = await readFile(
-            join(
-              packageRoot,
-              "node_modules",
-              "issue-runner-core",
-              "prompts",
-              "implement.md",
-            ),
-            "utf8",
-          );
-          assert.equal(
-            args.message,
-            template
-              .trimEnd()
-              .replace("{{issue}}", "42")
-              .replace("{{instructions}}", marker)
-              .replace("{{path}}", JSON.stringify(saved.invocation.path)),
-          );
-          assert.equal(saved.probe, undefined);
-          if (reply === "reject")
-            return {
-              _tag: "OrchestratorMcpFailure",
-              code: "thread_not_sendable",
-              message: "Thread cannot receive messages.",
-            };
-          history.push(args.message);
-          delivered = saved.invocation.path;
-          return recordReceipt({
-            threadId: id,
-            messageId: "message-1",
-            runId: "run-1",
-            status: "running",
-            delivery: "started",
-          });
-        }
-        if (name === "t3_queue") {
-          assert.deepEqual(args, { threadId: id, action: "list", limit: 1 });
-          return { items: [], nextCursor: null };
-        }
-        if (name === "t3_thread_organize") {
-          assert.deepEqual(args, { threadId: id, action: "archive" });
-          const saved = await checkpoint();
-          assert.equal(saved.phase, "implementation_completed");
-          assert.equal(saved.result.outcome, "no_change");
-          accepted = saved;
-          archived = true;
-          return { sequence: 1 };
-        }
-        assert.fail(`Unexpected T3 tool ${name}`);
-      });
-      try {
-        await initialize(server.endpoint, false, marker);
-        const run = runCli(undefined, 60_000);
-        if (!scenario.errors) {
-          // Observe the pending checkpoint after the server finishes sending a valid receipt, before Agent completion.
-          const deadline = Date.now() + Math.max(40_000, corePhaseTimeout);
-          const validSendResponseFinished = () =>
-            server.state.finishedToolResponses.some(
-              ({ name, payload }) =>
-                name === "t3_thread_send" &&
-                payload.threadId === id &&
-                payload.messageId === "message-1" &&
-                payload.runId === "run-1",
-            );
-          while (!validSendResponseFinished() && Date.now() < deadline) {
-            const early = await Promise.race([
-              run,
-              new Promise((resolve) => setTimeout(resolve, 100)),
-            ]);
-            assert.equal(early, undefined, early?.output);
-          }
-          assert.ok(
-            delivered && validSendResponseFinished(),
-            "No valid send receipt finished",
-          );
-          await assert.rejects(stat(delivered), { code: "ENOENT" });
-          pending = await checkpoint();
-          assert.equal(pending.phase, "implementing");
-          assert.equal(pending.result, undefined);
-          assert.equal(archived, false);
-          assert.equal((await fixture()).closed, undefined);
-          await writeFile(
-            `${delivered}.tmp`,
-            JSON.stringify({
-              outcome: "no_change",
-              summary: "Fixture already satisfied.",
-              commits: [],
-              findings_file: null,
-              pr_title: "Fixture",
-              pr_body: "Closes #42",
-            }),
-          );
-          await rename(`${delivered}.tmp`, delivered);
-        }
-        const result = await run;
-        assertRetryIdentity();
-        assert.deepEqual(
-          Object.values(attempts).map((calls) => calls.length),
-          [scenario.launch.length, scenario.send.length],
-        );
-        assert.equal(history.length, scenario.messages);
-        assert.equal(receipts.size, scenario.threads + scenario.messages);
-        assert.ok(launched);
-        assert.ok(!result.output.includes(server.token));
-        if (scenario.errors) {
-          assert.notEqual(result.code, 0, result.output);
-          for (const error of scenario.errors)
-            assert.match(result.output, error);
-          assert.equal(
-            retryExhausted.test(result.output),
-            scenario.errors.includes(retryExhausted),
-          );
-          assert.equal(
-            (await checkpoint()).roles.implement?.sessionid,
-            scenario.send.length ? id : undefined,
-          );
-          assert.equal(archived, false);
-          assert.equal((await fixture()).closed, undefined);
-          return;
-        }
-        assert.equal(result.code, 0, result.output);
-        assert.ok(
-          result.output.includes(
-            `Issue #42 implement sessionid=${id} handoff=${delivered}`,
-          ),
-          result.output,
-        );
-        if (scenario.rotateCredential) {
-          assert.equal(
-            attempts.t3_thread_launch[0].authorization,
-            `Bearer ${server.token}`,
-          );
-          assert.equal(
-            attempts.t3_thread_send[0].authorization,
-            [...server.state.authorizations][1],
-          );
-        }
-        assert.ok(archived && accepted);
-        assert.equal((await fixture()).closed, true);
-      } finally {
-        await server.close();
-      }
-    });
-
-  for (const mode of ["recover-handoff", "recover-enter"])
-    test(`fresh CLI resumes interrupted implementation (${mode})`, async () => {
-      const { log, fixture, checkpoint, initialize, runCli } =
-        await coreFixture();
-      const launcher = "launcher-thread";
-      const id = "native-task-thread";
-      const projectId = "launcher-project";
-      const marker = "Entire user prompt.\n\nSecond line with Unicode: 雪.";
-      const history = [];
-      let launched,
-        archived = false,
-        pending,
-        delivered,
-        accepted,
-        launcherReads,
-        busy = false,
-        taskReads = 0;
-      const server = await substitute(async (name, args) => {
-        if (name === "t3_thread_read") {
-          if (args.threadId === launcher) {
-            launcherReads = server.state.reads;
-            return { thread: { threadId: launcher, projectId } };
-          }
-          assert.equal(args.threadId, id);
-          taskReads++;
-          return {
-            thread: {
-              threadId: id,
-              projectId,
-              worktreePath: launched.workspaceStrategy.worktreePath,
-              title: launched.title,
-              archived,
-              activeRunId: busy ? "run-1" : null,
-              status: busy ? "running" : "completed",
-            },
-            recentRuns: [],
-            items: history,
-          };
-        }
-        if (name === "t3_thread_launch") {
-          assert.equal(launched, undefined);
-          assert.ok(
-            server.state.reads > launcherReads,
-            "Tab creation must authorize after launcher resolution",
-          );
-          assert.equal(args.projectId, projectId);
-          assert.equal(args.title, "issue-42 implement");
-          assert.deepEqual(args.modelSelection, {
-            instanceId: "codex-instance",
-            model: "fixture-model",
-            options: [{ id: "reasoningEffort", value: "high" }],
-          });
-          await assertWorktreeStrategy(
-            args.workspaceStrategy,
-            (await fixture()).worktree,
-          );
-          assert.ok(!("message" in args));
-          launched = args;
-          return {
-            threadId: id,
-            projectId,
-            modelSelection: args.modelSelection,
-            runId: null,
-            status: null,
-          };
-        }
-        if (name === "t3_queue") {
-          assert.deepEqual(args, { threadId: id, action: "list", limit: 1 });
-          return { items: [], nextCursor: null };
-        }
-        if (name === "t3_thread_send") {
-          const liveOutput = readFileSync(log, "utf8");
-          assert.equal(args.threadId, id);
-          const saved = await checkpoint();
-          assert.equal(saved.roles.implement.sessionid, id);
-          assert.equal(saved.phase, "implementing");
-          assert.ok(
-            liveOutput.includes(
-              `Issue #42 implement sessionid=${id} handoff=${saved.invocation.path}`,
-            ),
-            liveOutput,
-          );
-          const template = await readFile(
-            join(
-              packageRoot,
-              "node_modules",
-              "issue-runner-core",
-              "prompts",
-              "implement.md",
-            ),
-            "utf8",
-          );
-          assert.equal(
-            args.message,
-            history.length
-              ? "continue"
-              : template
-                  .trimEnd()
-                  .replace("{{issue}}", "42")
-                  .replace("{{instructions}}", marker)
-                  .replace("{{path}}", JSON.stringify(saved.invocation.path)),
-          );
-          assert.equal(busy, false);
-          assert.equal(saved.probe, undefined);
-          history.push(args.message);
-          delivered = saved.invocation.path;
-          return {
-            threadId: id,
-            messageId: "message-1",
-            runId: "run-1",
-            status: "running",
-            delivery: "started",
-          };
-        }
-        if (name === "t3_thread_organize") {
-          assert.deepEqual(args, { threadId: id, action: "archive" });
-          const saved = await checkpoint();
-          assert.equal(saved.phase, "implementation_completed");
-          assert.equal(saved.result.outcome, "no_change");
-          accepted = saved;
-          archived = true;
-          return { sequence: 1 };
-        }
-        assert.fail(`Unexpected T3 tool ${name}`);
-      });
-      let child;
-      try {
-        await initialize(server.endpoint, false, marker);
-        let run = runCli((process) => {
-          child = process;
-        });
-        // Observe the acknowledged prompt's pending checkpoint before simulating Agent completion.
-        const deadline = Date.now() + corePhaseTimeout;
-        const validSendResponseFinished = () =>
-          server.state.finishedToolResponses.some(
-            ({ name, payload }) =>
-              name === "t3_thread_send" &&
-              payload.threadId === id &&
-              payload.messageId === "message-1" &&
-              payload.runId === "run-1",
-          );
-        while (!validSendResponseFinished() && Date.now() < deadline) {
-          const early = await Promise.race([
-            run,
-            new Promise((resolve) => setTimeout(resolve, 100)),
-          ]);
-          assert.equal(early, undefined, early?.output);
-        }
-        assert.ok(
-          delivered && validSendResponseFinished(),
-          "No task prompt acknowledged",
-        );
-        await assert.rejects(stat(delivered), { code: "ENOENT" });
-        pending = await checkpoint();
-        assert.equal(pending.phase, "implementing");
-        assert.equal(pending.result, undefined);
-        assert.equal(archived, false);
-        assert.equal((await fixture()).closed, undefined);
-        child.kill("SIGTERM");
-        assert.notEqual((await run).code, 0);
-        busy = true;
-        run = runCli((process) => {
-          child = process;
-        });
-        await waitForOutput(log, /Press q to exit.*Enter would advance/, run);
-        assert.match(
-          readFileSync(log, "utf8"),
-          /finish or stop the turn in T3, then rerun the same command/i,
-        );
-        child.stdin.write("q\n");
-        const failed = await run;
-        assert.notEqual(failed.code, 0, failed.output);
-        assert.equal(taskReads, 1);
-        assert.equal(history.length, 1);
-        assert.equal(archived, false);
-        assert.equal((await checkpoint()).roles.implement.sessionid, id);
-        busy = false;
-        if (mode === "recover-enter") {
-          run = runCli((process) => {
-            child = process;
-          });
-          await waitForOutput(log, /Press q to exit.*Enter would advance/, run);
-          assert.equal(taskReads, 1, "Saved pause must precede retry");
-          child.stdin.write("\n");
-          await waitForOutput(log, /handoff=/, run);
-          const deadline = Date.now() + corePhaseTimeout;
-          while (history.length < 2 && Date.now() < deadline)
-            await new Promise((resolve) => setTimeout(resolve, 50));
-          assert.equal(history.length, 2);
-          assert.equal(taskReads, 3);
-        }
-        await writeFile(
-          `${delivered}.tmp`,
-          JSON.stringify({
-            outcome: "no_change",
-            summary: "Fixture already satisfied.",
-            commits: [],
-            findings_file: null,
-            pr_title: "Fixture",
-            pr_body: "Closes #42",
-          }),
-        );
-        await rename(`${delivered}.tmp`, delivered);
-        if (mode === "recover-handoff") run = runCli();
-        const result = await run;
-        assert.equal(result.code, 0, result.output);
-        assert.ok(
-          result.output.includes(
-            `Issue #42 implement sessionid=${id} handoff=${delivered}`,
-          ),
-          result.output,
-        );
-        assert.equal(history.length, mode === "recover-enter" ? 2 : 1);
-        if (mode === "recover-handoff") {
-          assert.equal(
-            taskReads,
-            1,
-            "Existing handoff must bypass thread execution",
-          );
-          assert.equal(archived, false, "Unowned thread is retained");
-        } else assert.ok(archived && accepted);
-        assert.equal((await fixture()).closed, true);
-      } finally {
-        child?.kill("SIGTERM");
-        await server.close();
-      }
-    });
-
-  async function waitForOutput(log, pattern, run) {
-    const deadline = Date.now() + corePhaseTimeout;
+    // Prevent an early exit from leaving a rejected subprocess promise unhandled.
+    void run.catch(() => {});
+    let completed;
+    const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
-      if (pattern.test(readFileSync(log, "utf8"))) return;
       const early = await Promise.race([
         run,
-        new Promise((resolve) => setTimeout(resolve, 50)),
+        new Promise((resolve) => setTimeout(resolve, 100)),
       ]);
       assert.equal(early, undefined, early?.output);
+      const result = await tool("listRuns");
+      assert.notEqual(result.isError, true);
+      const { runs } = result.structuredContent;
+      assert.ok(runs.length <= 1);
+      const live = runs[0];
+      if (!live) continue;
+      assert.equal(live.run.project, "demo");
+      assert.deepEqual(live.run.selection, { kind: "issue", issueNumber: 42 });
+      const status = await tool("getRunStatus", { runId: live.run.runId });
+      assert.notEqual(status.isError, true);
+      if (status.structuredContent.state === "completed") {
+        completed = status.structuredContent;
+        break;
+      }
+      assert.deepEqual(
+        status.structuredContent.pauses,
+        [],
+        readFileSync(log, "utf8"),
+      );
     }
-    assert.fail(`No ${pattern} in output: ${readFileSync(log, "utf8")}`);
+    assert.ok(completed, readFileSync(log, "utf8"));
+    assert.equal(completed.outcome, "succeeded");
+    assert.equal(completed.issues[0].outcome, "no_change");
+    assert.equal(
+      (await tool("endRun", { runId: completed.run.runId })).isError,
+      undefined,
+    );
+    const result = await run;
+    assert.equal(result.code, 0, result.output);
+    assert.ok(launched && sent && archived);
+    assert.equal(JSON.parse(await readFile(stateFile, "utf8")).closed, true);
+    assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
+  } finally {
+    child?.kill();
+    await run?.catch(() => {});
+    await client.close();
+    await server.close();
   }
-
-  test("installed Runner loads the packaged guidance template and queues advice in its launcher", async () => {
-    const { launch, log, initialize, runCli } = await coreFixture();
-    let child;
-    let resolveGuidance;
-    const guidance = new Promise((resolve) => {
-      resolveGuidance = resolve;
-    });
-    const server = await substitute((name, args) => {
-      if (name === "t3_thread_read" && args.threadId === "launcher-thread") {
-        return {
-          thread: { threadId: "launcher-thread", projectId: "project" },
-        };
-      }
-      if (name === "t3_thread_send") {
-        resolveGuidance(args);
-        return {
-          threadId: "launcher-thread",
-          messageId: "diagnostic",
-          runId: "queued-run",
-          delivery: "queued",
-        };
-      }
-      return unauthorized;
-    });
-    try {
-      await initialize(server.endpoint, false, "Implement the fixture.");
-      const configPath = join(launch, "demo", "config.yaml");
-      const config = parse(await readFile(configPath, "utf8"));
-      config.terminalPlugins.pauseGuidance = "false";
-      await writeFile(configPath, stringify(config));
-      const invalid = await runCli();
-      assert.notEqual(invalid.code, 0);
-      assert.match(
-        invalid.output,
-        /terminalPlugins\.pauseGuidance must be a boolean/,
-      );
-      delete config.terminalPlugins.pauseGuidance;
-      await writeFile(configPath, stringify(config));
-      const run = runCli((process) => {
-        child = process;
-      });
-      const args = await Promise.race([guidance, run]);
-      assert.equal(args.threadId, "launcher-thread", JSON.stringify(args));
-      assert.equal(args.mode, "queue");
-      const template = await readFile(
-        join(packageRoot, "prompts", "runner-pause-guidance.md"),
-        "utf8",
-      );
-      const output = readFileSync(log, "utf8");
-      assert.match(output, /Enter to retry, .*q\/EOF to cancel/);
-      assert.equal(
-        args.message,
-        template.replace("<output>", () =>
-          output.split("\n").slice(-15).join("\n"),
-        ),
-      );
-      assert.match(args.message, /Diagnose only; do not take action\./);
-      child.stdin.write("q\n");
-      assert.notEqual((await run).code, 0);
-    } finally {
-      child?.kill("SIGTERM");
-      await server.close();
-    }
-  });
-
-  for (const mode of [
-    "create auth loss",
-    "close auth loss",
-    "lost archive reply",
-    "exit after accepted handoff",
-    "execute auth loss",
-    "submit auth loss",
-  ])
-    test(`Core recovery: ${mode}`, async () => {
-      const { cli, log, fixture, checkpoint, initialize, runCli } =
-        await coreFixture();
-      const marker = "Implement the fixture exactly once.";
-      const id = "owned-task";
-      const projectId = "project";
-      const history = [];
-      const reads = [];
-      let thread,
-        launchAttempts = 0,
-        sendAttempts = 0,
-        archiveAttempts = 0,
-        child;
-      const server = await substitute(async (name, args, authorization) => {
-        if (name === "t3_thread_read" && args.threadId === "launcher-thread") {
-          if (mode === "create auth loss" && !server.state.replacementToken)
-            server.state.authorizations.clear();
-          return { thread: { threadId: "launcher-thread", projectId } };
-        }
-        if (name === "t3_thread_launch") {
-          launchAttempts++;
-          if (mode === "execute auth loss") return unauthorized;
-          assert.equal(thread, undefined);
-          if (mode === "create auth loss")
-            assert.equal(
-              authorization,
-              `Bearer ${server.state.replacementToken}`,
-            );
-          thread = {
-            threadId: id,
-            projectId,
-            archived: false,
-            activeRunId: null,
-            status: "completed",
-            worktreePath: args.workspaceStrategy.worktreePath,
-            title: args.title,
-          };
-          return { threadId: id, projectId, runId: null };
-        }
-        assert.equal(args.threadId, id);
-        assert.ok(thread);
-        if (name === "t3_thread_read") {
-          reads.push({ archived: thread.archived, authorization });
-          return { thread };
-        }
-        if (name === "t3_queue") return { items: [], nextCursor: null };
-        if (name === "t3_thread_send") {
-          sendAttempts++;
-          const saved = await checkpoint();
-          assert.equal(saved.roles.implement.sessionid, id);
-          if (sendAttempts === 1) assert.ok(args.message.includes(marker));
-          else assert.equal(args.message, "continue");
-          if (mode === "submit auth loss" && sendAttempts === 1)
-            return unauthorized;
-          history.push(args.message);
-          if (mode === "close auth loss") server.state.authorizations.clear();
-          await writeFile(
-            `${saved.invocation.path}.tmp`,
-            JSON.stringify({
-              outcome: "no_change",
-              summary: "Fixture already satisfied.",
-              commits: [],
-              findings_file: null,
-              pr_title: "Fixture",
-              pr_body: "Closes #42",
-            }),
-          );
-          await rename(`${saved.invocation.path}.tmp`, saved.invocation.path);
-          return { threadId: id, messageId: "message", runId: "run" };
-        }
-        if (name === "t3_thread_organize") {
-          assert.deepEqual(args, { threadId: id, action: "archive" });
-          archiveAttempts++;
-          const saved = await checkpoint();
-          assert.equal(saved.phase, "implementation_completed");
-          assert.equal(saved.result.outcome, "no_change");
-          if (mode === "exit after accepted handoff") return undefined;
-          thread.archived = true;
-          if (mode === "lost archive reply") return undefined;
-          return { sequence: 1 };
-        }
-        assert.fail(`Unexpected T3 tool ${name}`);
-      });
-      const start = () =>
-        runCli((process) => {
-          child = process;
-        });
-      const signIn = async () => {
-        server.state.replacementToken = `replacement-${randomUUID()}`;
-        const result = await cli(["auth", "login", server.endpoint], {
-          approve,
-        });
-        assert.equal(result.code, 0, result.output);
-      };
-      const checkLogin = (output) => {
-        assert.ok(
-          output.includes(`issue-runner-t3 auth login ${server.endpoint}`),
-          output,
-        );
-        assert.ok(!output.includes(server.token));
-      };
-      try {
-        await initialize(server.endpoint, false, marker);
-        let run = start();
-        if (mode === "submit auth loss") {
-          const rejected = await run;
-          assert.notEqual(rejected.code, 0, rejected.output);
-          checkLogin(rejected.output);
-          assert.equal(history.length, 0);
-          const saved = await checkpoint();
-          assert.equal(saved.roles.implement.sessionid, id);
-          assert.equal(saved.pendingPrompt, undefined);
-          await signIn();
-          run = start();
-        } else if (mode === "execute auth loss") {
-          await waitForOutput(
-            log,
-            /Command will not be replayed:.*HTTP 401/,
-            run,
-          );
-          checkLogin(readFileSync(log, "utf8"));
-          assert.equal(
-            (await checkpoint()).roles.implement?.sessionid,
-            undefined,
-          );
-          await signIn();
-          child.stdin.write("q\n");
-          assert.notEqual((await run).code, 0);
-          run = start();
-          await waitForOutput(
-            log,
-            /Enter to restart the entire Issue #42/,
-            run,
-          );
-          child.stdin.write("q\n");
-          assert.notEqual((await run).code, 0);
-          assert.equal(launchAttempts, 1);
-          assert.equal(sendAttempts, 0);
-          return;
-        } else {
-          const authLoss = mode.endsWith("auth loss");
-          await waitForOutput(
-            log,
-            authLoss
-              ? /Operation failed:.*HTTP 401/
-              : /Operation failed:.*t3_thread_organize/,
-            run,
-          );
-          if (authLoss) {
-            checkLogin(readFileSync(log, "utf8"));
-            await signIn();
-          }
-          if (mode !== "create auth loss") {
-            const saved = await checkpoint();
-            assert.equal(saved.roles.implement.sessionid, id);
-            assert.equal(saved.phase, "implementation_completed");
-            assert.equal(saved.result.outcome, "no_change");
-            assert.equal(archiveAttempts, authLoss ? 0 : 1);
-            assert.equal((await fixture()).closed, undefined);
-          } else assert.equal(launchAttempts, 0);
-          if (mode === "exit after accepted handoff") {
-            assert.match(
-              readFileSync(log, "utf8"),
-              /owned-task may need manual archival/,
-            );
-            child.stdin.write("q\n");
-            assert.notEqual((await run).code, 0);
-            run = start();
-          } else child.stdin.write("\n");
-        }
-        const result = await run;
-        assert.equal(result.code, 0, result.output);
-        assert.equal(launchAttempts, 1);
-        assert.equal(history.length, 1);
-        assert.equal(sendAttempts, mode === "submit auth loss" ? 2 : 1);
-        assert.equal(archiveAttempts, 1);
-        assert.equal((await fixture()).closed, true);
-        assert.equal(thread.archived, mode !== "exit after accepted handoff");
-        if (mode === "lost archive reply")
-          assert.deepEqual(
-            reads.map((read) => read.archived),
-            [false, false, true],
-          );
-        if (mode === "exit after accepted handoff")
-          assert.deepEqual(
-            reads.map((read) => read.archived),
-            [false, false],
-          );
-        if (mode === "close auth loss")
-          assert.ok(
-            reads.every(
-              (read) =>
-                read.authorization ===
-                `Bearer ${server.state.replacementToken}`,
-            ),
-          );
-      } finally {
-        child?.kill("SIGTERM");
-        await server.close();
-      }
-    });
-
-  test("Core Review fix reopens the implementation thread with its history and updated stage title", async () => {
-    const { log, fixture, checkpoint, initialize, runCli, commit } =
-      await coreFixture();
-    const projectId = "launcher-project";
-    const threads = new Map();
-    let child,
-      fix,
-      fixed = false,
-      secondReview = false;
-    const saveHandoff = async (path, result) => {
-      await writeFile(`${path}.tmp`, JSON.stringify(result));
-      await rename(`${path}.tmp`, path);
-    };
-    const server = await substitute(async (name, args) => {
-      if (name === "t3_thread_read" && args.threadId === "launcher-thread")
-        return { thread: { threadId: "launcher-thread", projectId } };
-      if (name === "t3_thread_launch") {
-        const threadId =
-          args.title === "issue-42 implement" ? "implementation" : "review";
-        assert.equal(
-          threads.has(threadId),
-          false,
-          "Each role must launch exactly once",
-        );
-        assert.equal(args.projectId, projectId);
-        await assertWorktreeStrategy(
-          args.workspaceStrategy,
-          (await fixture()).worktree,
-        );
-        threads.set(threadId, {
-          threadId,
-          projectId,
-          title: args.title,
-          worktreePath: args.workspaceStrategy.worktreePath,
-          archived: false,
-          activeRunId: null,
-          status: "completed",
-          modelSelection: args.modelSelection,
-          history: [],
-        });
-        return { threadId, projectId, runId: null };
-      }
-      const thread = threads.get(args.threadId);
-      assert.ok(thread, `Unexpected thread ${args.threadId}`);
-      if (name === "t3_thread_read")
-        return { thread, recentRuns: [], items: thread.history };
-      if (name === "t3_queue") return { items: [], nextCursor: null };
-      if (name === "t3_thread_organize") {
-        if (args.action === "unarchive") assert.equal(thread.archived, true);
-        else assert.equal(args.action, "archive");
-        thread.archived = args.action === "archive";
-        return { sequence: 1 };
-      }
-      if (name === "t3_thread_update") {
-        assert.equal(args.action, "rename");
-        assert.equal(thread.archived, false);
-        assert.ok(!("modelSelection" in args));
-        thread.title = args.title;
-        return { sequence: 2, title: args.title };
-      }
-      if (name === "t3_thread_send") {
-        assert.equal(thread.archived, false);
-        const saved = await checkpoint();
-        thread.history.push(args.message);
-        if (saved.phase === "implementing") {
-          assert.equal(args.threadId, "implementation");
-          const implementation = await commit(
-            thread.worktreePath,
-            "Implement fixture",
-          );
-          await saveHandoff(saved.invocation.path, {
-            outcome: "committed",
-            summary: "Implemented",
-            commits: [implementation],
-            findings_file: null,
-            pr_title: "Fixture",
-            pr_body: "Closes #42",
-          });
-        } else if (saved.phase === "reviewing" && saved.reviews.length === 1) {
-          assert.equal(args.threadId, "review");
-          assert.equal(thread.title, "issue-42 review r1");
-          const round = saved.reviews[0];
-          await writeFile(round.findings, "Fix the fixture.");
-          await saveHandoff(round.invocation.path, {
-            outcome: "findings",
-            summary: "Found a defect",
-            commits: [],
-            findings_file: round.findings,
-          });
-        } else if (saved.phase === "fixing_review") {
-          assert.equal(args.threadId, "implementation");
-          assert.equal(saved.roles.implement.sessionid, "implementation");
-          assert.equal(thread.title, "issue-42 fix review r1");
-          assert.equal(thread.history.length, 2);
-          assert.match(thread.history[0], /Implement the fixture/);
-          assert.ok(
-            args.message.includes(JSON.stringify(saved.reviews[0].findings)),
-          );
-          assert.deepEqual(thread.modelSelection, {
-            instanceId: "codex-instance",
-            model: "fixture-model",
-            options: [{ id: "reasoningEffort", value: "high" }],
-          });
-          fix = await commit(thread.worktreePath, "Fix Review finding");
-          await saveHandoff(saved.reviews[0].fix.invocation.path, {
-            outcome: "committed",
-            summary: "Fixed",
-            commits: [fix],
-            findings_file: null,
-          });
-          fixed = true;
-        } else {
-          assert.equal(saved.phase, "reviewing");
-          assert.equal(saved.reviews.length, 2);
-          assert.equal(args.threadId, "review");
-          assert.equal(thread.title, "issue-42 review r2");
-          assert.deepEqual(saved.reviews[0].fix.result.commits, [fix]);
-          secondReview = true;
-        }
-        return {
-          threadId: args.threadId,
-          messageId: randomUUID(),
-          runId: randomUUID(),
-        };
-      }
-      assert.fail(`Unexpected T3 tool ${name}`);
-    });
-    try {
-      await initialize(server.endpoint, true, "Implement the fixture.");
-      const run = runCli((process) => {
-        child = process;
-      });
-      const deadline = Date.now() + corePhaseTimeout;
-      while (!secondReview && Date.now() < deadline) {
-        const early = await Promise.race([
-          run,
-          new Promise((resolve) => setTimeout(resolve, 50)),
-        ]);
-        assert.equal(early, undefined, early?.output);
-      }
-      assert.ok(fixed && secondReview, readFileSync(log, "utf8"));
-      child.kill("SIGTERM");
-      assert.notEqual((await run).code, 0);
-      assert.equal(threads.size, 2);
-      assert.equal(threads.get("implementation").archived, true);
-      assert.equal(threads.get("implementation").history.length, 2);
-      assert.equal(threads.get("review").history.length, 2);
-    } finally {
-      child?.kill("SIGTERM");
-      await server.close();
-    }
-  });
 });
 
-test("custom-only browser login, status, and init use the Core templates and retain the endpoint", async () => {
-  const { cli, home, launch } = await cliFixture();
+test("custom-only browser login and status preserve private endpoint credentials", async () => {
+  const { cli, home } = await cliFixture();
   const server = await substitute();
   try {
-    const initArgs = [
-      "init",
-      "--project",
-      "authorized",
-      "--mcp-url",
-      `${server.endpoint}/`,
-    ];
-    const unauthorized = await cli(initArgs);
-    assert.notEqual(unauthorized.code, 0);
-    assert.ok(
-      unauthorized.output.includes(`auth login ${server.endpoint}`),
-      unauthorized.output,
-    );
-    await assert.rejects(stat(join(launch, "authorized")), { code: "ENOENT" });
     const login = await cli(["auth", "login", server.endpoint], {
       cwd: home,
       approve,
@@ -1922,49 +993,31 @@ test("custom-only browser login, status, and init use the Core templates and ret
     assert.equal(status.code, 0, status.output);
     assert.ok(status.output.includes(`Authorized for ${server.endpoint}`));
     assert.equal((await stat(join(store, file))).mtimeMs, before.mtimeMs);
-    const init = await cli(initArgs);
-    assert.equal(init.code, 0, init.output);
-    assert.ok(!init.output.includes(server.token));
-    const template = await readFile(
-      join(
-        packageRoot,
-        "node_modules",
-        "issue-runner-core",
-        "templates",
-        "config.yaml",
-      ),
-      "utf8",
-    );
-    const expected = parse(template);
-    expected.terminalPlugins.mcpUrl = server.endpoint;
-    const config = await readFile(
-      join(launch, "authorized", "config.yaml"),
-      "utf8",
-    );
-    assert.deepEqual(parse(config), expected);
-    assert.deepEqual(
-      (await readdir(join(launch, "authorized", "prompts"))).sort(),
-      ["documentation.md", "implement.md", "review.md"],
-    );
-    const repeat = await cli(initArgs);
-    assert.notEqual(repeat.code, 0);
-    assert.match(repeat.output, /already exists/);
-    assert.equal(
-      await readFile(join(launch, "authorized", "config.yaml"), "utf8"),
-      config,
-    );
-    assert.ok(server.state.reads >= 2);
+    assert.equal(server.state.reads, 1);
   } finally {
     await server.close();
   }
 });
 
-test("missing credentials prevent Core from creating a Project", async () => {
+test("Core init creates the published templates without credentials", async () => {
   const { cli, home, launch } = await cliFixture();
-  const result = await cli(["init", "--project", "unauthorized"]);
-  assert.notEqual(result.code, 0, result.output);
-  assert.match(result.output, /auth login http:\/\/127\.0\.0\.1:3773\/mcp/);
-  await assert.rejects(stat(join(launch, "unauthorized")), { code: "ENOENT" });
+  const config = await initProject(cli, launch, "demo");
+  const templateRoot = join(
+    packageRoot,
+    "node_modules",
+    "issue-runner-core",
+    "templates",
+  );
+  assert.deepEqual(
+    config,
+    parse(await readFile(join(templateRoot, "config.yaml"), "utf8")),
+  );
+  for (const prompt of ["implement.md", "review.md", "documentation.md"]) {
+    assert.equal(
+      await readFile(join(launch, "demo", "prompts", prompt), "utf8"),
+      await readFile(join(templateRoot, "prompts", prompt), "utf8"),
+    );
+  }
   const status = await cli(["auth", "status"]);
   assert.notEqual(status.code, 0);
   assert.match(status.output, /missing/i);
@@ -1976,60 +1029,50 @@ test("missing credentials prevent Core from creating a Project", async () => {
 
 test("init refuses existing child directories and preserves partial Project output", async () => {
   const { cli, launch } = await cliFixture();
-  const server = await substitute();
-  try {
-    assert.equal(
-      (await cli(["auth", "login", server.endpoint], { approve })).code,
-      0,
-    );
-    const init = (key) =>
-      cli(["init", "--project", key, "--mcp-url", server.endpoint]);
-    const existing = join(launch, "existing");
-    await mkdir(existing);
-    await writeFile(join(existing, "notes.md"), "Operator work");
-    const refused = await init("existing");
-    assert.notEqual(refused.code, 0);
-    assert.match(refused.output, /destination already exists/);
-    assert.deepEqual(await readdir(existing), ["notes.md"]);
-    assert.equal(
-      await readFile(join(existing, "notes.md"), "utf8"),
-      "Operator work",
-    );
+  const init = (key) => cli(["init", "--project", key]);
+  const existing = join(launch, "existing");
+  await mkdir(existing);
+  await writeFile(join(existing, "notes.md"), "Operator work");
+  const refused = await init("existing");
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.output, /destination already exists/);
+  assert.deepEqual(await readdir(existing), ["notes.md"]);
+  assert.equal(
+    await readFile(join(existing, "notes.md"), "utf8"),
+    "Operator work",
+  );
 
-    const template = join(
-      packageRoot,
-      "node_modules",
-      "issue-runner-core",
-      "templates",
-      "prompts",
-      "review.md",
-    );
-    await rename(template, `${template}.unavailable`);
-    try {
-      const failed = await init("partial");
-      assert.notEqual(failed.code, 0);
-      assert.match(failed.output, /partial output was retained/);
-    } finally {
-      await rename(`${template}.unavailable`, template);
-    }
-    const partial = join(launch, "partial");
-    const config = await readFile(join(partial, "config.yaml"), "utf8");
-    const prompt = await readFile(
-      join(partial, "prompts", "implement.md"),
-      "utf8",
-    );
-    const repeat = await init("partial");
-    assert.notEqual(repeat.code, 0);
-    assert.match(repeat.output, /destination already exists/);
-    assert.equal(await readFile(join(partial, "config.yaml"), "utf8"), config);
-    assert.equal(
-      await readFile(join(partial, "prompts", "implement.md"), "utf8"),
-      prompt,
-    );
-    assert.deepEqual(await readdir(join(partial, "prompts")), ["implement.md"]);
+  const template = join(
+    packageRoot,
+    "node_modules",
+    "issue-runner-core",
+    "templates",
+    "prompts",
+    "review.md",
+  );
+  await rename(template, `${template}.unavailable`);
+  try {
+    const failed = await init("partial");
+    assert.notEqual(failed.code, 0);
+    assert.match(failed.output, /partial output was retained/);
   } finally {
-    await server.close();
+    await rename(`${template}.unavailable`, template);
   }
+  const partial = join(launch, "partial");
+  const config = await readFile(join(partial, "config.yaml"), "utf8");
+  const prompt = await readFile(
+    join(partial, "prompts", "implement.md"),
+    "utf8",
+  );
+  const repeat = await init("partial");
+  assert.notEqual(repeat.code, 0);
+  assert.match(repeat.output, /destination already exists/);
+  assert.equal(await readFile(join(partial, "config.yaml"), "utf8"), config);
+  assert.equal(
+    await readFile(join(partial, "prompts", "implement.md"), "utf8"),
+    prompt,
+  );
+  assert.deepEqual(await readdir(join(partial, "prompts")), ["implement.md"]);
 });
 
 test("normalized endpoints share credentials and distinct endpoints are isolated", async () => {
@@ -2127,12 +1170,7 @@ test("status and the command gate report rejected, insufficient, expired, and un
   const { cli, home, launch } = await cliFixture();
   const server = await substitute();
   try {
-    const project = join(launch, "custom");
-    await mkdir(project);
-    await writeFile(
-      join(project, "config.yaml"),
-      `terminalPlugins:\n  agentStartDelay: 0\n  mcpUrl: ${server.endpoint}/\n`,
-    );
+    await initProject(cli, launch, "custom", `${server.endpoint}/`);
     const run = () =>
       cli(["run", "--project=custom", "--issue", "1"], {
         env: { T3CODE_THREAD_ID: "launcher" },
@@ -2161,12 +1199,6 @@ test("status and the command gate report rejected, insufficient, expired, and un
     assert.match(failedRead.output, /authenticated MCP read/);
     assert.ok(!failedRead.output.includes(server.token));
     server.state.readError = false;
-    const reads = server.state.reads;
-    // Core can now validate the intentionally incomplete config, rather than failing authorization.
-    const authorizedRun = await run();
-    assert.notEqual(authorizedRun.code, 0);
-    assert.match(authorizedRun.output, /tracker must be an object/i);
-    assert.equal(server.state.reads, reads + 1);
     const store = join(home, ".issue-runner-t3");
     const [filename] = await readdir(store);
     const credentialFile = join(store, filename);
@@ -2243,7 +1275,7 @@ test("the browser callback rejects an incorrect state and does not save a denied
   }
 });
 
-test("a stalled MCP initialization notification times out before status or init can hang", async () => {
+test("a stalled MCP initialization notification times out before status or Run can hang", async () => {
   const { cli, launch } = await cliFixture();
   const server = await substitute();
   try {
@@ -2251,13 +1283,15 @@ test("a stalled MCP initialization notification times out before status or init 
       (await cli(["auth", "login", server.endpoint], { approve })).code,
       0,
     );
+    await initProject(cli, launch, "stalled", server.endpoint);
     server.state.stallInitialized = true;
     const started = Date.now();
     const timeout = 20_000;
     const results = await Promise.all([
       cli(["auth", "status", server.endpoint], { timeout }),
-      cli(["init", "--project", "stalled", "--mcp-url", server.endpoint], {
+      cli(["run", "--project", "stalled", "--issue", "1"], {
         timeout,
+        env: { T3CODE_THREAD_ID: "launcher" },
       }),
     ]);
     assert.equal(server.state.stalled, 2);
@@ -2267,7 +1301,10 @@ test("a stalled MCP initialization notification times out before status or init 
       assert.match(result.output, /timed out.*reachable/i);
       assert.ok(!result.output.includes(server.token));
     }
-    await assert.rejects(stat(join(launch, "stalled")), { code: "ENOENT" });
+    assert.deepEqual((await readdir(join(launch, "stalled"))).sort(), [
+      "config.yaml",
+      "prompts",
+    ]);
   } finally {
     await server.close();
   }

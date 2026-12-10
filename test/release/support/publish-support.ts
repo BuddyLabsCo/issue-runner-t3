@@ -17,7 +17,7 @@ export const readyPackage = {
     version: "0.1.0",
     description: "Issue Runner for T3 Code",
     type: "module",
-    exports: "./dist/enhancement.js",
+    exports: "./dist/adapter.js",
     bin: { "issue-runner-t3": "dist/cli.js" },
     dependencies: { "issue-runner-core": "0.1.1" },
     keywords: [
@@ -31,24 +31,17 @@ export const readyPackage = {
       "ai-agents",
       "coding-agent",
     ],
-    files: [
-      "dist",
-      "prompts/runner-pause-guidance.md",
-      "skills/issue-runner-t3",
-    ],
+    files: ["dist", "skills/issue-runner-t3"],
     engines: { node: ">=22.18.0 <23" },
     license: "MIT",
   },
   files: {
     "dist/cli.js": 'console.log("issue-runner-t3 0.1.1 (core 0.1.1)");\n',
-    "dist/enhancement.js":
-      "export const contractVersion = 3; export async function createEnhancement() {}\n",
+    "dist/adapter.js":
+      "export const contractVersion = 1; export async function createPlatformAdapter() {}\n",
     "dist/authorization.js": "export {};\n",
     "dist/credentials.js": "export {};\n",
     "dist/oauth.js": "export {};\n",
-    "dist/terminal.js": "export {};\n",
-    "dist/pause-guidance.js": "export {};\n",
-    "prompts/runner-pause-guidance.md": "Fixture guidance <output>\n",
     "skills/issue-runner-t3/SKILL.md": "# T3 companion skill\n",
     "skills/issue-runner-t3/scripts/launch-terminal.mjs": "export {};\n",
     "README.md": "# issue-runner-t3\n",
