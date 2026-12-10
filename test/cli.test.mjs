@@ -210,7 +210,13 @@ function coreMcp(home, launch) {
     command: windows ? process.execPath : bin,
     args: windows ? [bin, "mcp"] : ["mcp"],
     cwd: launch,
-    env: { HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: "" },
+    // Core launches Windows PowerShell for registry ACL checks.
+    env: {
+      ...(windows ? windowsPowerShellEnv({}) : {}),
+      HOME: home,
+      USERPROFILE: home,
+      T3CODE_THREAD_ID: "",
+    },
     stderr: "pipe",
   });
   let stderr = "";
@@ -218,12 +224,22 @@ function coreMcp(home, launch) {
     stderr += chunk;
   });
   const client = new Client({ name: "packed-cli-test", version: "1" });
-  return { client, transport, stderr: () => stderr };
+  const tool = async (name, args = {}) => {
+    try {
+      return await client.callTool({ name, arguments: args }, undefined, {
+        // Core may retry a timed-out Windows ACL batch before loopback I/O.
+        timeout: windows ? 35_000 : 10_000,
+      });
+    } catch (error) {
+      throw new Error(`Core MCP ${name} failed: ${stderr}`, { cause: error });
+    }
+  };
+  return { client, transport, tool, stderr: () => stderr };
 }
 
 test("installed Core MCP lists Runs without a Project, Supervisor or credentials", async () => {
   const { home, launch, cli } = await cliFixture();
-  const { client, transport, stderr } = coreMcp(home, launch);
+  const { client, transport, tool, stderr } = coreMcp(home, launch);
   try {
     await client.connect(transport, { timeout: 10_000 });
     const { tools } = await client.listTools({}, { timeout: 10_000 });
@@ -233,19 +249,11 @@ test("installed Core MCP lists Runs without a Project, Supervisor or credentials
       "listRuns",
       "respondToPause",
     ]);
-    const result = await client.callTool(
-      { name: "listRuns", arguments: {} },
-      undefined,
-      { timeout: 10_000 },
-    );
+    const result = await tool("listRuns");
     assert.notEqual(result.isError, true);
     assert.deepEqual(result.structuredContent, { runs: [] });
     assert.equal(stderr(), "");
-    const missing = await client.callTool(
-      { name: "getRunStatus", arguments: { runId: "not-a-run" } },
-      undefined,
-      { timeout: 10_000 },
-    );
+    const missing = await tool("getRunStatus", { runId: "not-a-run" });
     assert.equal(missing.isError, true);
     assert.equal(missing.structuredContent.code, "RUN_NOT_FOUND");
     assert.deepEqual(await readdir(launch), []);
@@ -844,7 +852,7 @@ test("installed Core MCP discovers a Run and exits it after verified Handoff", a
     }
     assert.fail(`Unexpected T3 tool ${name}`);
   });
-  const { client, transport } = coreMcp(home, launch);
+  const { client, transport, tool } = coreMcp(home, launch);
   let child, run;
   try {
     assert.equal(
@@ -871,10 +879,6 @@ test("installed Core MCP discovers a Run and exits it after verified Handoff", a
       "Issue Runner fixture",
     );
     await client.connect(transport, { timeout: 10_000 });
-    const tool = (name, args = {}) =>
-      client.callTool({ name, arguments: args }, undefined, {
-        timeout: 10_000,
-      });
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
     run = cli(["run", "--project", "demo", "--issue", "42"], {
       log,

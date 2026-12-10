@@ -27,6 +27,8 @@ async function main() {
     console.log(`Authorized for ${endpoint}.`);
     return;
   }
+  // Core's registry uses Windows PowerShell, not PowerShell 7 modules.
+  if (process.platform === "win32") delete process.env.PSModulePath;
   // Core routes mcp, init and help without initializing a per-Run Adapter.
   await runCli({ commandName, commandVersion: version, adapter });
   if (!args.length || ["--help", "-h"].includes(args[0])) {
