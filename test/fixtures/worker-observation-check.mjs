@@ -71,11 +71,11 @@ try {
     }
   } else {
     // Hold each condition for multiple complete polls, independently of read order.
-    async function blocked(name, views = []) {
+    async function blocked(name, views = [], expected = []) {
       await phase(name);
       await observed(name, "activity", 2);
       for (const view of views) await observed(name, view);
-      assert.deepEqual(events, [], name);
+      assert.deepEqual(events, expected, name);
     }
     await observed("stale", "activity", 2);
     assert.deepEqual(events, []);
@@ -92,17 +92,50 @@ try {
     await blocked("queue", ["queue"]);
     await blocked("race", ["queue", "messages"]);
     await blocked("marker", ["queue", "messages"]);
-    await blocked("page-outage", ["queue", "messages", "older"]);
+    await blocked("page-outage", ["queue", "messages", "older-200"]);
+    await blocked("older-marker", [
+      "queue",
+      "messages",
+      "older-200",
+      "older-100",
+    ]);
     await phase("rollover");
     await expectEvents(["input_ready"]);
-    await observed("rollover", "older");
-    await phase("second");
+    await observed("rollover", "older-100");
+    // The second receipt appears terminal only while a newer Turn is active.
+    await phase("second-active");
     await send("second");
+    await blocked("second-active", [], ["input_ready"]);
+    await phase("cached-rollover");
     await expectEvents(["input_ready", "input_ready"]);
-    await observed("second", "activity", 3);
-    assert.deepEqual(events, ["input_ready", "input_ready"]);
+    // The third receipt settles unseen during an outage and rolls out of the projection.
+    await phase("third-queued");
+    await send("third");
+    const readyTwice = ["input_ready", "input_ready"];
+    await blocked("third-queued", [], readyTwice);
+    await blocked("third-outage", [], readyTwice);
+    await blocked("lookup-incomplete", [], readyTwice);
+    await blocked("lookup-unordered", [], readyTwice);
+    for (const condition of [
+      "unavailable",
+      "timed-out",
+      "nonterminal",
+      "wrong-thread",
+      "wrong-run",
+    ]) {
+      await blocked("lookup-" + condition, ["lookup"], readyTwice);
+    }
+    await phase("lookup-restored");
+    await expectEvents([...readyTwice, "input_ready"]);
+    await observed("lookup-restored", "activity", 3);
+    assert.deepEqual(events, [...readyTwice, "input_ready"]);
     await phase("closure");
-    await expectEvents(["input_ready", "input_ready", "session_closed"]);
+    await expectEvents([
+      "input_ready",
+      "input_ready",
+      "input_ready",
+      "session_closed",
+    ]);
     await unsubscribe();
     await unsubscribe();
     await assert.rejects(send("after-unsubscribe"));

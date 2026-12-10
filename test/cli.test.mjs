@@ -1400,7 +1400,18 @@ for (const closure of ["missing", "archived"]) {
     const { cli, launch } = await cliFixture();
     const phases = observationPhases(launch);
     let sends = 0,
-      interrupts = 0;
+      interrupts = 0,
+      raceAfterQueue = false,
+      unexpectedLookups = 0;
+    const calls = [];
+    function record(phase, call) {
+      calls.push({ phase, call });
+      phases.mark(phase, call);
+    }
+    const historyWindow = (last) =>
+      Array.from({ length: 50 }, (_, i) =>
+        run("followup-" + (last - i), last - i),
+      );
     const run = (runId, ordinal, status = "failed") => ({
       runId,
       ordinal,
@@ -1423,7 +1434,7 @@ for (const closure of ["missing", "archived"]) {
       }
       if (name === "t3_thread_send") {
         sends++;
-        assert.ok(sends <= 2);
+        assert.ok(sends <= 3);
         return {
           threadId: "worker",
           messageId: "message-" + sends,
@@ -1432,19 +1443,46 @@ for (const closure of ["missing", "archived"]) {
           status: "queued",
         };
       }
+      if (name === "t3_thread_wait") {
+        if (
+          !phase.startsWith("lookup-") ||
+          ["lookup-incomplete", "lookup-unordered"].includes(phase)
+        )
+          unexpectedLookups++;
+        record(phase, "lookup");
+        assert.deepEqual(args, {
+          threadId: "worker",
+          runId: "run-3",
+          timeoutMs: 250,
+        });
+        if (phase === "lookup-unavailable")
+          return { code: "run_not_found", message: "unknown" };
+        return {
+          threadId: phase === "lookup-wrong-thread" ? "other" : "worker",
+          runId: phase === "lookup-wrong-run" ? "restart" : "run-3",
+          status: phase === "lookup-nonterminal" ? "running" : "failed",
+          timedOut: phase === "lookup-timed-out",
+        };
+      }
       if (name === "t3_queue") {
-        phases.mark(phase, "queue");
+        record(phase, "queue");
+        if (phase === "race") raceAfterQueue = true;
         return {
           items: phase === "queue" ? [{ queuedRunId: "unrelated" }] : [],
           nextCursor: null,
         };
       }
       assert.equal(name, "t3_thread_read");
-      if (args.view)
-        phases.mark(
+      if (args.view) {
+        record(
           phase,
-          args.beforePosition === undefined ? args.view : "older",
+          args.beforePosition === undefined
+            ? args.view
+            : "older-" + args.beforePosition,
         );
+        if (phase === "race" && args.view === "activity")
+          raceAfterQueue = false;
+      }
       if (phase === "resume")
         return workerSnapshot(
           launch,
@@ -1469,13 +1507,56 @@ for (const closure of ["missing", "archived"]) {
           { latestRunId: "unknown", status: "failed" },
           [run("unknown", 3)],
         );
-      const rollover = ["page-outage", "rollover"].includes(phase);
-      const latest = rollover ? "followup-60" : sends === 2 ? "run-2" : "run-1";
-      const recent = rollover
-        ? Array.from({ length: 50 }, (_, i) =>
-            run("followup-" + (i + 11), i + 11),
-          )
-        : [old, run("run-1", 2), ...(sends === 2 ? [run("run-2", 61)] : [])];
+      if (phase === "second-active")
+        return workerSnapshot(
+          launch,
+          {
+            latestRunId: "followup-62",
+            activeRunId: "followup-62",
+            status: "running",
+          },
+          [
+            run("followup-62", 62, "running"),
+            ...(sends === 2 ? [run("run-2", 61)] : []),
+          ],
+        );
+      if (phase === "cached-rollover")
+        return workerSnapshot(
+          launch,
+          { latestRunId: "followup-120", status: "failed", runCount: 120 },
+          historyWindow(120),
+        );
+      if (phase === "third-queued")
+        return workerSnapshot(
+          launch,
+          { latestRunId: "followup-120", status: "failed" },
+          [
+            ...(sends === 3 ? [run("run-3", 121, "queued")] : []),
+            ...historyWindow(120).slice(0, 49),
+          ],
+        );
+      if (phase === "third-outage") return unauthorized;
+      if (phase.startsWith("lookup-") || phase === "closure")
+        return workerSnapshot(
+          launch,
+          {
+            latestRunId: "followup-180",
+            runCount: 180,
+            status: "failed",
+            archived: phase === "closure" && closure === "archived",
+          },
+          phase === "lookup-incomplete"
+            ? historyWindow(180).slice(0, 49)
+            : phase === "lookup-unordered"
+              ? historyWindow(180).reverse()
+              : historyWindow(180),
+        );
+      const rollover = ["page-outage", "older-marker", "rollover"].includes(
+        phase,
+      );
+      const last = phase === "rollover" ? 60 : 59;
+      const latest = rollover ? "followup-" + last : "run-1";
+      const recent = rollover ? historyWindow(last) : [old, run("run-1", 2)];
       const item = (type, text, position) => ({
         sourceThreadId: "worker",
         visibility: "local",
@@ -1484,23 +1565,32 @@ for (const closure of ["missing", "archived"]) {
         text,
         position,
       });
-      const raced = phase === "race" && args.view === "messages";
+      const raced = phase === "race" && raceAfterQueue;
       if (phase === "page-outage" && args.beforePosition !== undefined)
         return unauthorized;
       if (args.beforePosition !== undefined)
-        assert.equal(args.beforePosition, 100);
+        assert.ok([200, 100].includes(args.beforePosition));
       const items =
         args.view !== "messages"
           ? []
           : phase === "marker"
             ? [item("assistant_message", "[action required] human input", 201)]
-            : rollover && args.beforePosition !== undefined
-              ? [item("user_message", "Follow-up prompt", 99)]
+            : rollover && args.beforePosition === 100
+              ? phase === "older-marker"
+                ? [
+                    item(
+                      "assistant_message",
+                      "[action required] older reply",
+                      99,
+                    ),
+                  ]
+                : [item("user_message", "Follow-up prompt", 99)]
               : [];
       return workerSnapshot(
         launch,
         {
           latestRunId: latest,
+          runCount: rollover ? last : recent.length,
           status: raced ? "running" : "failed",
           activeRunId: raced ? latest : null,
           archived: phase === "closure" && closure === "archived",
@@ -1511,10 +1601,12 @@ for (const closure of ["missing", "archived"]) {
         },
         raced ? [run(latest, 2, "running")] : recent,
         items,
-        rollover &&
-          args.view === "messages" &&
-          args.beforePosition === undefined
-          ? 100
+        rollover && args.view === "messages"
+          ? args.beforePosition === undefined
+            ? 200
+            : args.beforePosition === 200
+              ? 100
+              : null
           : null,
       );
     });
@@ -1530,7 +1622,36 @@ for (const closure of ["missing", "archived"]) {
         timeout: 60_000,
       });
       assert.equal(result.code, 0, result.output);
-      assert.equal(sends, 2);
+      assert.equal(sends, 3);
+      assert.equal(unexpectedLookups, 0);
+      const ordered = calls.map(({ call }) => call);
+      const lastPage = calls.findIndex(
+        ({ phase, call }) => phase === "rollover" && call === "older-100",
+      );
+      assert.ok(lastPage >= 4);
+      assert.deepEqual(ordered.slice(lastPage - 4, lastPage + 1), [
+        "activity",
+        "queue",
+        "messages",
+        "older-200",
+        "older-100",
+      ]);
+      const lookup = calls.findIndex(
+        ({ phase, call }) => phase === "lookup-restored" && call === "lookup",
+      );
+      assert.ok(lookup > 0);
+      assert.deepEqual(ordered.slice(lookup - 1, lookup + 3), [
+        "activity",
+        "lookup",
+        "queue",
+        "messages",
+      ]);
+      assert.equal(
+        calls.filter(
+          ({ phase, call }) => phase === "lookup-restored" && call === "lookup",
+        ).length,
+        1,
+      );
       assert.equal(interrupts, 1);
     } finally {
       await server.close();

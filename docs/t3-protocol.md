@@ -11,7 +11,8 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | `orchestrator_capabilities` | Current calling thread | Invoking thread and inherited provider/model/options |
 | `t3_project_read` | `projectId` | Project workspace root |
 | `t3_project_list` | `limit: 1` | Authorization check |
-| `t3_thread_read` | `threadId`, `view`, `runLimit` | Thread identity, Project, Worktree, Native Turns and final replies |
+| `t3_thread_read` | `threadId`, `view`, `runLimit`, `beforePosition` | Thread identity, Project, Worktree, recent Native Turns and paged messages |
+| `t3_thread_wait` | `threadId`, exact `runId`, `timeoutMs` | Reconcile historical Native Turn settlement |
 | `t3_thread_launch` | `projectId`, `title`, `modelSelection`, `workspaceStrategy`, `clientRequestId` | Create an idle task thread |
 | `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages |
 | `t3_thread_interrupt` | `threadId`, exact prior `runId` | Request ordinary interruption during explicit resume |
@@ -129,7 +130,11 @@ sequenceDiagram
 
 ### Observe Worker settlement
 
-Core subscribes before submitting an Assignment. The Adapter polls the Thread and correlates the acknowledged native run IDs with the latest Native Turn. It checks the queue and re-reads the Thread before emitting `input_ready`.
+Core subscribes before submitting an Assignment. The Adapter polls the Thread and correlates acknowledged native run IDs with the latest Native Turn. It retains terminal evidence even while a newer Turn is active or blocked.
+
+[T3 0.1.14 returns recent runs in descending ordinal order](https://github.com/pingdotgg/t3code/blob/c0eed7328db2609e5a535be704e90638aef1c111/apps/server/src/mcp/OrchestratorMcpService.ts#L3746). If the total run count exceeds 50 and a complete 50-run window omits an unconfirmed submission, the Adapter requests its exact run with a short, abortable `t3_thread_wait`. A matching terminal result establishes settlement; the oldest returned ordinal bounds the missing run's ordinal. Missing, timed-out, mismatched or nonterminal results leave readiness unconfirmed.
+
+Before emitting `input_ready`, the Adapter checks the queue and re-reads the Thread in the messages view. It follows decreasing `beforePosition` cursors until it establishes the relevant Turn's final reply, prompt or history boundary. Each page must still confirm the same settled Turn.
 
 Initial idle state, unacknowledged submissions, pending work and a final reply starting with `[action required]` suppress readiness. A failed or interrupted relevant Turn can still be ready. Core alone checks Handoff evidence and applies recovery and correction limits.
 

@@ -19,6 +19,7 @@ import { normalizeEndpoint } from "./credentials.js";
 
 export const contractVersion = adapterContractVersion;
 
+const observedRunLimit = 50;
 const startUsage =
   "Expected t3 start --provider <instance-id> --model <model> [--option <id>=<value>].";
 const busyThreadMessage =
@@ -31,7 +32,7 @@ function nativeId(value: unknown): value is string {
   );
 }
 
-function acknowledgedSequence(value: unknown) {
+function nonnegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
@@ -198,7 +199,9 @@ async function readThreadSnapshot(
     "t3_thread_read",
     {
       threadId,
-      ...(view ? { view, runLimit: 50, limit: 100, maxCharsPerItem: 200 } : {}),
+      ...(view
+        ? { view, runLimit: observedRunLimit, limit: 100, maxCharsPerItem: 200 }
+        : {}),
       ...(beforePosition !== undefined ? { beforePosition } : {}),
     },
     signal,
@@ -356,7 +359,7 @@ async function resumeThread(
       },
       options.signal,
     );
-    if (!acknowledgedSequence(receipt.sequence))
+    if (!nonnegativeInteger(receipt.sequence))
       throw new Error("T3 did not acknowledge thread unarchive.");
   }
   // Do not interrupt unrelated queued work that started during validation.
@@ -375,7 +378,7 @@ async function resumeThread(
       options.signal,
     );
     if (
-      !acknowledgedSequence(receipt.sequence) ||
+      !nonnegativeInteger(receipt.sequence) ||
       receipt.title !== options.label
     )
       throw new Error("T3 did not acknowledge thread rename.");
@@ -410,7 +413,7 @@ async function archiveThread(
       threadId,
       action: "archive",
     });
-    if (!acknowledgedSequence(receipt.sequence))
+    if (!nonnegativeInteger(receipt.sequence))
       throw new Error("T3 did not acknowledge thread archival.");
   } catch (error) {
     if (error instanceof ThreadNotFoundError) return;
@@ -424,6 +427,7 @@ interface OwnedSession {
   signal: AbortSignal;
   controller: AbortController;
   observation?: Promise<void>;
+  // Values bound the ordinal of a positively settled submission; undefined is unknown.
   pendingRuns: Map<string, number | undefined>;
   messages: Map<
     string,
@@ -605,39 +609,108 @@ async function sendWorkerMessage(
 
 type ThreadSnapshot = Awaited<ReturnType<typeof readThreadSnapshot>>;
 
-function settledRun(
+function validOrdinal(value: unknown): value is number {
+  return nonnegativeInteger(value) && value > 0;
+}
+
+function rememberTerminalRuns(
   snapshot: ThreadSnapshot,
   pendingRuns: OwnedSession["pendingRuns"],
 ) {
-  const { thread, recentRuns } = snapshot;
-  if (!Array.isArray(recentRuns)) return;
-  // A terminal run can age out of the bounded projection while a later Turn
-  // is blocked. Keep exact positive evidence until readiness consumes it.
+  if (!Array.isArray(snapshot.recentRuns)) return;
+  // Keep positive evidence even when another Turn is active or blocked.
   for (const id of pendingRuns.keys()) {
-    const run = recentRuns.find((candidate) => candidate?.runId === id);
+    const run = snapshot.recentRuns.find(
+      (candidate) => candidate?.runId === id,
+    );
     if (run)
       pendingRuns.set(
         id,
-        isTerminalRun(run.status) &&
-          Number.isSafeInteger(run.ordinal) &&
-          run.ordinal > 0
+        isTerminalRun(run.status) && validOrdinal(run.ordinal)
           ? run.ordinal
           : undefined,
       );
   }
-  if (!isQuiescent(thread) || !nativeId(thread.latestRunId)) return;
-  const latest = recentRuns.find((run) => run?.runId === thread.latestRunId);
+}
+
+function settledTurn(snapshot: ThreadSnapshot) {
+  const { thread, recentRuns } = snapshot;
   if (
-    !latest ||
-    !isTerminalRun(latest.status) ||
-    !Number.isSafeInteger(latest.ordinal) ||
-    latest.ordinal < 1
+    !isQuiescent(thread) ||
+    !nativeId(thread.latestRunId) ||
+    !Array.isArray(recentRuns)
   )
     return;
-  for (const ordinal of pendingRuns.values()) {
-    if (ordinal === undefined || ordinal > latest.ordinal) return;
+  const latest = recentRuns.find((run) => run?.runId === thread.latestRunId);
+  if (!latest || !isTerminalRun(latest.status) || !validOrdinal(latest.ordinal))
+    return;
+  return { id: thread.latestRunId, ordinal: latest.ordinal };
+}
+
+function submissionsSettled(
+  pendingRuns: OwnedSession["pendingRuns"],
+  latestOrdinal: number,
+) {
+  return [...pendingRuns.values()].every(
+    (ordinal) => ordinal !== undefined && ordinal <= latestOrdinal,
+  );
+}
+
+// The pinned T3 read projection contains the highest run ordinals, but wait
+// returns only identity and status. A missing ID in a complete 50-run window
+// must precede the oldest returned ordinal; use that upper bound, not a guessed ordinal.
+function historicalOrdinalBound(snapshot: ThreadSnapshot, runId: string) {
+  const runs = snapshot.recentRuns;
+  if (
+    !Array.isArray(runs) ||
+    runs.length !== observedRunLimit ||
+    !validOrdinal(snapshot.thread.runCount) ||
+    snapshot.thread.runCount <= observedRunLimit ||
+    runs.some(
+      (run) =>
+        !nativeId(run?.runId) ||
+        !validOrdinal(run.ordinal) ||
+        run.runId === runId,
+    ) ||
+    new Set(runs.map((run) => run.runId)).size !== observedRunLimit ||
+    runs.some(
+      (run, index) => index > 0 && run.ordinal >= runs[index - 1].ordinal,
+    )
+  )
+    return;
+  const oldest = runs.at(-1).ordinal;
+  if (oldest > 1) return oldest - 1;
+}
+
+async function reconcileHistoricalRun(
+  endpoint: string,
+  session: OwnedSession,
+  snapshot: ThreadSnapshot,
+) {
+  for (const [runId, ordinal] of session.pendingRuns) {
+    if (ordinal !== undefined) continue;
+    const bound = historicalOrdinalBound(snapshot, runId);
+    if (bound === undefined) continue;
+    const receipt = await call(
+      endpoint,
+      "t3_thread_wait",
+      {
+        threadId: session.threadId,
+        runId,
+        timeoutMs: 250,
+      },
+      session.signal,
+    );
+    if (
+      receipt.threadId === session.threadId &&
+      receipt.runId === runId &&
+      receipt.timedOut === false &&
+      isTerminalRun(receipt.status)
+    )
+      session.pendingRuns.set(runId, bound);
+    // At most one bounded historical query per poll.
+    return;
   }
-  return { id: thread.latestRunId, ordinal: latest.ordinal as number };
 }
 
 function messageBlocker(
@@ -716,8 +789,12 @@ async function confirmReadyTurn(
   );
   // No relevant Turn before the first acknowledged Core submission.
   if (first.thread.archived !== false || ![...messages.values()].at(-1)) return;
-  const turn = settledRun(first, pendingRuns);
+  rememberTerminalRuns(first, pendingRuns);
+  const turn = settledTurn(first);
   if (!turn || turn.ordinal <= lastOrdinal) return;
+  if (!submissionsSettled(pendingRuns, turn.ordinal))
+    await reconcileHistoricalRun(endpoint, session, first);
+  if (!submissionsSettled(pendingRuns, turn.ordinal)) return;
 
   await assertEmptyQueue(
     endpoint,
@@ -735,8 +812,14 @@ async function confirmReadyTurn(
       beforePosition,
     );
     if (page.thread.archived !== false || messages.size !== revision) return;
-    const confirmed = settledRun(page, pendingRuns);
-    if (confirmed?.id !== turn.id || confirmed.ordinal !== turn.ordinal) return;
+    rememberTerminalRuns(page, pendingRuns);
+    const confirmed = settledTurn(page);
+    if (
+      confirmed?.id !== turn.id ||
+      confirmed.ordinal !== turn.ordinal ||
+      !submissionsSettled(pendingRuns, confirmed.ordinal)
+    )
+      return;
     const blocker = messageBlocker(page, turn.id);
     if (blocker !== undefined)
       return blocker ? undefined : { ...turn, revision };
