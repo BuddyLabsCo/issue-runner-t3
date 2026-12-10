@@ -11,11 +11,16 @@ const { handle, nativeSessionReference } = await adapter.startSession({
   signal: new AbortController().signal,
 });
 assert.equal(nativeSessionReference, "task");
-await adapter.sendMessage(handle, {
+const message = {
   messageId: "core-message",
   assignmentId: "assignment",
   text: `Handoff path: ${handoff}`,
-});
+};
+await adapter.sendMessage(handle, message);
+await assert.rejects(
+  adapter.sendMessage(handle, message),
+  /already submitted.*acknowledged/,
+);
 await assert.rejects(stat(handoff), { code: "ENOENT" });
 await assert.rejects(
   adapter.closeSession(handle),

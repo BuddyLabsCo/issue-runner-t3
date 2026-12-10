@@ -1,9 +1,11 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative } from "node:path";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import {
   adapterContractVersion,
+  type AgentMessage,
   type PlatformAdapterConfig,
   type PlatformAdapter,
   type SessionOptions,
@@ -18,8 +20,18 @@ export const contractVersion = adapterContractVersion;
 const startUsage =
   "Expected t3 start --provider <instance-id> --model <model> [--option <id>=<value>].";
 const busyThreadMessage =
-  "Saved T3 thread is busy or its idle state is unconfirmed. After exiting, finish or stop the turn in T3, then rerun the same command.";
+  "Saved T3 thread is busy or its idle state is unconfirmed. Finish or stop the turn in T3.";
 class ThreadNotFoundError extends Error {}
+
+function nativeId(value: unknown): value is string {
+  return (
+    typeof value === "string" && value.length > 0 && !/[\s\p{Cc}]/u.test(value)
+  );
+}
+
+function acknowledgedSequence(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
 
 function startSelection(args: string[]) {
   const { values } = parseArgs({
@@ -90,22 +102,36 @@ async function readThread(
   endpoint: string,
   threadId: string,
   projectId?: string,
+  signal?: AbortSignal,
 ) {
-  const { thread } = await call(endpoint, "t3_thread_read", { threadId });
+  const { thread } = await call(
+    endpoint,
+    "t3_thread_read",
+    { threadId },
+    signal,
+  );
   if (
     !thread ||
     typeof thread !== "object" ||
     !("threadId" in thread) ||
     thread.threadId !== threadId ||
     !("projectId" in thread) ||
-    typeof thread.projectId !== "string" ||
-    !thread.projectId.trim()
+    !nativeId(thread.projectId)
   ) {
     throw new Error("T3 returned an invalid thread identity.");
   }
   if (projectId !== undefined && thread.projectId !== projectId)
     throw new Error("Saved T3 thread belongs to another project.");
   return thread as Record<string, unknown> & { projectId: string };
+}
+
+async function verifyWorktree(thread: Record<string, unknown>, cwd: string) {
+  if (
+    typeof thread.worktreePath !== "string" ||
+    !(await sameWorktree(thread.worktreePath, cwd))
+  ) {
+    throw new Error("T3 thread Worktree does not resolve to the Core cwd.");
+  }
 }
 
 async function readResumeCandidate(
@@ -115,14 +141,7 @@ async function readResumeCandidate(
   cwd: string,
 ) {
   const thread = await readThread(endpoint, threadId, projectId);
-  if (
-    typeof thread.worktreePath !== "string" ||
-    !(await sameWorktree(thread.worktreePath, cwd))
-  ) {
-    throw new Error(
-      "Saved T3 thread Worktree does not resolve to the Core cwd.",
-    );
-  }
+  await verifyWorktree(thread, cwd);
   if (!hasInactiveRunStatus(thread)) throw new Error(busyThreadMessage);
   return thread;
 }
@@ -183,7 +202,7 @@ async function resumeThread(
       },
       options.signal,
     );
-    if (typeof receipt.sequence !== "number")
+    if (!acknowledgedSequence(receipt.sequence))
       throw new Error("T3 did not acknowledge thread unarchive.");
   }
   if (thread.title !== options.label) {
@@ -198,7 +217,10 @@ async function resumeThread(
       },
       options.signal,
     );
-    if (typeof receipt.sequence !== "number" || receipt.title !== options.label)
+    if (
+      !acknowledgedSequence(receipt.sequence) ||
+      receipt.title !== options.label
+    )
       throw new Error("T3 did not acknowledge thread rename.");
   }
   return threadId;
@@ -208,15 +230,27 @@ async function archiveThread(
   endpoint: string,
   threadId: string,
   projectId: string,
+  cwd: string,
 ) {
   const busy =
-    "Cannot archive a T3 thread that is busy or its idle state is unconfirmed. Finish or stop the work in T3 before retrying.";
+    "Cannot archive a T3 thread that is busy or its idle state is unconfirmed.";
   async function readArchivedOrRequireIdle() {
     const thread = await readThread(endpoint, threadId, projectId);
     if (typeof thread.archived !== "boolean")
       throw new Error("T3 did not return the thread archival state.");
-    if (!thread.archived && !hasInactiveRunStatus(thread))
-      throw new Error(busy);
+    if (!thread.archived) {
+      await verifyWorktree(thread, cwd);
+      if (
+        !hasInactiveRunStatus(thread) ||
+        thread.pendingRequestCount !== 0 ||
+        (thread.blockedOnThreadWait != null &&
+          thread.blockedOnThreadWait !== false) ||
+        (thread.pendingBackgroundTasks != null &&
+          (!Array.isArray(thread.pendingBackgroundTasks) ||
+            thread.pendingBackgroundTasks.length > 0))
+      )
+        throw new Error(busy);
+    }
     return thread.archived;
   }
   try {
@@ -232,15 +266,186 @@ async function archiveThread(
     threadId,
     action: "archive",
   });
-  if (typeof receipt.sequence !== "number")
+  if (!acknowledgedSequence(receipt.sequence))
     throw new Error("T3 did not acknowledge thread archival.");
+}
+
+interface OwnedSession {
+  threadId: string;
+  cwd: string;
+  signal: AbortSignal;
+  messages: Map<
+    string,
+    { nativeMessageId: string; nativeRunId: string } | null
+  >;
+}
+
+async function readProjectRoot(endpoint: string, projectId: string) {
+  const project = await call(endpoint, "t3_project_read", { projectId });
+  if (
+    project.id !== projectId ||
+    typeof project.workspaceRoot !== "string" ||
+    !isAbsolute(project.workspaceRoot)
+  )
+    throw new Error("T3 returned an invalid containing Project.");
+  const projectRoot = await realpath(project.workspaceRoot);
+  if (!(await stat(projectRoot)).isDirectory())
+    throw new Error("T3 Project workspace root is not a directory.");
+  return projectRoot;
+}
+
+async function validateWorktree(
+  endpoint: string,
+  projectRoot: string,
+  options: SessionOptions,
+) {
+  options.signal.throwIfAborted();
+  if (!isAbsolute(options.cwd))
+    throw new Error("T3 requires an absolute Worktree.");
+  const cwd = await realpath(options.cwd);
+  if (!(await stat(cwd)).isDirectory())
+    throw new Error("T3 requires an existing Worktree directory.");
+  const { stdout } = await promisify(execFile)(
+    "git",
+    ["worktree", "list", "--porcelain", "-z"],
+    { cwd: projectRoot, signal: options.signal },
+  );
+  const worktrees = stdout
+    .split("\0")
+    .filter((line) => line.startsWith("worktree "));
+  if (
+    !(
+      await Promise.all(
+        worktrees.map((line) => sameWorktree(line.slice(9), cwd)),
+      )
+    ).some(Boolean)
+  )
+    throw new Error("Core Worktree does not belong to the T3 Project.");
+  await checkAuthorization(endpoint);
+  options.signal.throwIfAborted();
+  return cwd;
+}
+
+async function launchWorker(
+  endpoint: string,
+  projectId: string,
+  launcherId: string,
+  cwd: string,
+  options: SessionOptions,
+) {
+  const [tool, action, ...args] = options.command.trim().split(/\s+/);
+  if (tool !== "t3" || action !== "start") throw new Error(startUsage);
+  const modelSelection = startSelection(args);
+  const clientRequestId = randomUUID();
+  let identity = "";
+  try {
+    const result = await call(
+      endpoint,
+      "t3_thread_launch",
+      {
+        projectId,
+        title: options.label,
+        modelSelection,
+        workspaceStrategy: { type: "existing_worktree", worktreePath: cwd },
+        clientRequestId,
+      },
+      options.signal,
+    );
+    if (typeof result.threadId === "string" && result.threadId.trim())
+      identity = ` (unverified threadId: ${JSON.stringify(result.threadId)})`;
+    if (
+      !nativeId(result.threadId) ||
+      result.threadId === launcherId ||
+      result.projectId !== projectId ||
+      result.runId !== null
+    )
+      throw new Error("T3 did not acknowledge an idle Worker Thread launch.");
+    const thread = await readThread(
+      endpoint,
+      result.threadId,
+      projectId,
+      options.signal,
+    );
+    await verifyWorktree(thread, cwd);
+    if (
+      thread.parentThreadId !== null ||
+      thread.archived !== false ||
+      thread.activeRunId !== null ||
+      thread.status !== "idle" ||
+      thread.title !== options.label ||
+      thread.providerInstanceId !== modelSelection.instanceId ||
+      thread.model !== modelSelection.model
+    )
+      throw new Error(
+        "T3 did not verify the launched idle top-level Worker Thread.",
+      );
+    options.signal.throwIfAborted();
+    return result.threadId;
+  } catch (error) {
+    throw new Error(
+      `Worker launch ${clientRequestId} at ${endpoint} in Project ${projectId} at ${cwd}${identity}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+}
+
+async function sendWorkerMessage(
+  endpoint: string,
+  projectId: string,
+  session: OwnedSession,
+  message: AgentMessage,
+) {
+  const { threadId, cwd, signal, messages } = session;
+  signal.throwIfAborted();
+  if (messages.has(message.messageId))
+    throw new Error(
+      `Core message ${message.messageId} already submitted to T3 thread ${threadId} (${messages.get(message.messageId) ? "acknowledged" : "uncertain"}); do not replay.`,
+    );
+  // Reserve the Core ID before sending; an uncertain receipt is not permission to replay.
+  messages.set(message.messageId, null);
+  try {
+    const thread = await readThread(endpoint, threadId, projectId, signal);
+    await verifyWorktree(thread, cwd);
+    if (thread.archived !== false)
+      throw new Error(
+        "T3 Worker Thread is archived or its archival state is unconfirmed.",
+      );
+    signal.throwIfAborted();
+    const receipt = await call(
+      endpoint,
+      "t3_thread_send",
+      {
+        threadId,
+        message: message.text,
+        mode: "queue",
+        clientRequestId: message.messageId,
+      },
+      signal,
+    );
+    if (
+      receipt.threadId !== threadId ||
+      !nativeId(receipt.messageId) ||
+      !nativeId(receipt.runId) ||
+      (receipt.delivery !== "started" && receipt.delivery !== "queued")
+    )
+      throw new Error("T3 did not acknowledge queued message delivery.");
+    messages.set(message.messageId, {
+      nativeMessageId: receipt.messageId,
+      nativeRunId: receipt.runId,
+    });
+  } catch (error) {
+    throw new Error(
+      `Core message ${message.messageId} to T3 thread ${threadId} at ${endpoint} in Project ${projectId} at ${cwd}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
 }
 
 export async function createPlatformAdapter(
   config: PlatformAdapterConfig,
 ): Promise<PlatformAdapter> {
   const launcherId = process.env.T3CODE_THREAD_ID;
-  if (!launcherId?.trim())
+  if (!nativeId(launcherId))
     throw new Error(
       "Start issue-runner-t3 from a T3 Code integrated terminal.",
     );
@@ -248,111 +453,56 @@ export async function createPlatformAdapter(
   await checkAuthorization(endpoint);
   const launcher = await readThread(endpoint, launcherId);
   const projectId = launcher.projectId;
-  const sessions = new Map<
-    SessionHandle,
-    { threadId: string; signal: AbortSignal }
-  >();
+  const projectRoot = await readProjectRoot(endpoint, projectId);
+  const sessions = new Map<SessionHandle, OwnedSession>();
   const closed = new WeakSet<SessionHandle>();
   function owned(handle: SessionHandle) {
     const session = sessions.get(handle);
     if (!session) throw new Error("Unknown T3 session handle.");
     return session;
   }
-  async function validate(options: SessionOptions) {
-    options.signal.throwIfAborted();
-    if (!isAbsolute(options.cwd))
-      throw new Error("T3 requires an absolute Worktree.");
-    const cwd = await realpath(options.cwd);
-    await checkAuthorization(endpoint);
-    options.signal.throwIfAborted();
-    return cwd;
-  }
-  function bind(threadId: string, signal: AbortSignal) {
+  function bind(threadId: string, cwd: string, signal: AbortSignal) {
+    if ([...sessions.values()].some((session) => session.threadId === threadId))
+      throw new Error(
+        `T3 Thread ${threadId} at ${endpoint} in Project ${projectId} at ${cwd} already belongs to a live Agent Session.`,
+      );
     const handle = {};
-    sessions.set(handle, { threadId, signal });
+    sessions.set(handle, { threadId, cwd, signal, messages: new Map() });
     return { handle, nativeSessionReference: threadId };
   }
   return {
     async startSession(options) {
-      const cwd = await validate(options);
-      const [tool, action, ...args] = options.command.trim().split(/\s+/);
-      if (tool !== "t3" || action !== "start") throw new Error(startUsage);
-      const result = await callMcp(
+      const cwd = await validateWorktree(endpoint, projectRoot, options);
+      const threadId = await launchWorker(
         endpoint,
-        "t3_thread_launch",
-        {
-          projectId,
-          title: options.label,
-          modelSelection: startSelection(args),
-          workspaceStrategy: { type: "existing_worktree", worktreePath: cwd },
-          clientRequestId: randomUUID(),
-        },
-        options.signal,
+        projectId,
+        launcherId,
+        cwd,
+        options,
       );
-      if ("code" in result)
-        throw new Error(`t3_thread_launch: ${result.message}`);
-      if (
-        typeof result.threadId !== "string" ||
-        !result.threadId.trim() ||
-        result.threadId === launcherId ||
-        result.projectId !== projectId ||
-        result.runId !== null
-      ) {
-        const identity =
-          typeof result.threadId === "string" && result.threadId.trim()
-            ? ` (unverified threadId: ${JSON.stringify(result.threadId)})`
-            : "";
-        throw new Error(
-          `T3 did not acknowledge an idle Worker Thread launch${identity}. Inspect T3 before retrying.`,
-        );
-      }
-      return bind(result.threadId, options.signal);
+      return bind(threadId, cwd, options.signal);
     },
     async resumeSession(options) {
       if (options.nativeSessionReference === launcherId)
         throw new Error("Cannot resume the containing T3 Thread as a Worker.");
-      await validate(options);
+      const cwd = await validateWorktree(endpoint, projectRoot, options);
       const [tool, action, ...args] = options.command.trim().split(/\s+/);
       if (tool !== "t3" || action !== "resume")
         throw new Error("Expected t3 resume <sessionref>.");
       const threadId = await resumeThread(endpoint, projectId, args, options);
-      return bind(threadId, options.signal);
+      return bind(threadId, cwd, options.signal);
     },
     async sendMessage(handle, message) {
-      const { threadId, signal } = owned(handle);
-      signal.throwIfAborted();
-      const receipt = await callMcp(
-        endpoint,
-        "t3_thread_send",
-        {
-          threadId,
-          message: message.text,
-          mode: "queue",
-          clientRequestId: message.messageId,
-        },
-        signal,
-      );
-      if ("code" in receipt)
-        throw new Error(`t3_thread_send: ${receipt.message}`);
-      if (
-        receipt.threadId !== threadId ||
-        typeof receipt.messageId !== "string" ||
-        !receipt.messageId.trim() ||
-        typeof receipt.runId !== "string" ||
-        !receipt.runId.trim()
-      )
-        throw new Error(
-          `T3 did not acknowledge message delivery to ${threadId}. Inspect T3 before retrying.`,
-        );
+      await sendWorkerMessage(endpoint, projectId, owned(handle), message);
     },
     async closeSession(handle) {
       if (closed.has(handle)) return;
-      const { threadId } = owned(handle);
+      const { threadId, cwd } = owned(handle);
       try {
-        await archiveThread(endpoint, threadId, projectId);
+        await archiveThread(endpoint, threadId, projectId, cwd);
       } catch (error) {
         throw new Error(
-          `${error instanceof Error ? error.message : String(error)} T3 thread ${threadId} may need manual archival after restart.`,
+          `${error instanceof Error ? error.message : String(error)} Retained T3 thread ${threadId} at ${endpoint} in Project ${projectId} at ${cwd}.`,
           { cause: error },
         );
       }

@@ -25,17 +25,30 @@ if (scenario === "wrong-project") {
     assert.doesNotMatch(error.message, /disposable-/);
     return true;
   });
+} else if (scenario === "foreign-cwd") {
+  await assert.rejects(start(), /not belong to the T3 Project/);
+} else if (scenario === "wrong-worktree") {
+  await assert.rejects(start(), /Worktree/);
+} else if (scenario === "wrong-read-id") {
+  await assert.rejects(start(), /invalid thread identity/);
+} else if (["child-thread", "wrong-model"].includes(scenario)) {
+  await assert.rejects(start(), /idle top-level Worker Thread/);
 } else if (scenario === "lost-launch") {
   await assert.rejects(start(), /Cannot complete an authenticated MCP/);
 } else {
   const { handle } = await start();
+  const message = {
+    messageId: "core-message",
+    assignmentId: "assignment",
+    text: "Test",
+  };
   await assert.rejects(
-    adapter.sendMessage(handle, {
-      messageId: "core-message",
-      assignmentId: "assignment",
-      text: "Test",
-    }),
-    /acknowledge|Cannot complete an authenticated MCP/,
+    adapter.sendMessage(handle, message),
+    /acknowledge|Cannot complete an authenticated MCP|Worktree/,
+  );
+  await assert.rejects(
+    adapter.sendMessage(handle, message),
+    /already submitted/,
   );
 }
 await adapter.dispose();
