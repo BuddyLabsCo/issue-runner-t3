@@ -4,6 +4,28 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { projectIdentity } from "./project-config.mjs";
 
+function verifySupervisor(thread, capabilities) {
+  const providerId = capabilities?.inheritedProviderInstanceId;
+  const provider =
+    typeof providerId === "string" &&
+    providerId.trim() &&
+    Array.isArray(capabilities.providers) &&
+    capabilities.providers.find((p) => p?.providerInstanceId === providerId);
+  if (
+    thread.parentThreadId !== null ||
+    thread.worktreePath !== null ||
+    thread.archived !== false ||
+    capabilities?.parentThreadId !== thread.threadId ||
+    capabilities.runtimeMode !== "full-access" ||
+    provider?.canRunChildTask !== true ||
+    !Array.isArray(provider.runtimeModes) ||
+    !provider.runtimeModes.includes("full-access")
+  )
+    throw new Error(
+      "Verify the top-level Supervisor in Full Access mode and its inherited provider.",
+    );
+}
+
 // The Supervisor owns native launch and subsequent repair authorization.
 export function prepareRecovery({
   project,
@@ -13,20 +35,7 @@ export function prepareRecovery({
   resourcePaths,
 }) {
   const { checkout, repository } = projectIdentity(project, thread);
-  const provider = capabilities?.providers?.find(
-    (p) => p.providerInstanceId === capabilities.inheritedProviderInstanceId,
-  );
-  if (
-    thread.parentThreadId !== null ||
-    thread.worktreePath ||
-    thread.archived ||
-    capabilities?.parentThreadId !== thread.threadId ||
-    capabilities.runtimeMode !== "full-access" ||
-    !provider?.runtimeModes?.includes("full-access")
-  )
-    throw new Error(
-      "Verify the top-level Supervisor in Full Access mode and its inherited provider.",
-    );
+  verifySupervisor(thread, capabilities);
   if (
     typeof exception !== "string" ||
     !exception.trim() ||

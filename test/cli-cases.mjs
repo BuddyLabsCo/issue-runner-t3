@@ -32,6 +32,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { substitute, unauthorized } from "./fixtures/mcp-substitute.mjs";
+import { recoveryLifecycle } from "./fixtures/recovery-lifecycle.mjs";
 import {
   configureDeliveryProject,
   deliveryCapabilities,
@@ -353,6 +354,7 @@ test("installed Skill prepares an independent Recovery Thread with its full role
       parentThreadId: null,
       worktreePath: null,
       runtimeMode: "full-access",
+      archived: false,
     },
     capabilities: {
       ...deliveryCapabilities("supervisor"),
@@ -404,18 +406,107 @@ test("installed Skill prepares an independent Recovery Thread with its full role
     (await readFile(join(references, "recovery-resume.md"), "utf8")).trim(),
     "Resume as Recovery Agent. Review your role instructions if needed.",
   );
-  for (const invalid of [
-    { thread: { ...request.thread, runtimeMode: "auto" } },
-    { thread: { ...request.thread, parentThreadId: "other" } },
-    { thread: { ...request.thread, worktreePath: checkout } },
-    { capabilities: { ...request.capabilities, parentThreadId: "other" } },
-    { capabilities: { ...request.capabilities, providers: [] } },
-    { project: { ...request.project, id: "other" } },
-    { exception: "" },
-    { resourcePaths: ["relative"] },
+  const supervisorRole = await readFile(
+    join(references, "supervisor.md"),
+    "utf8",
+  );
+  for (const contract of [
+    /nested `thread` record/,
+    /t3_thread_launch.*Omit `modelSelection`/,
+    /Immediately start one dedicated Thread Observer/,
+    /stopOnSettle: false/,
+    /T3CODE_THREAD_ID/,
+    /launch-terminal\.mjs.*--observe/s,
+    /--observer-status <terminal-id>/,
+    /Explicitly authorize a specific repair only after reviewing the investigation/,
+    /same Recovery Thread using `t3_thread_send`/,
+    /recovery-resume\.md/,
+    /Native Turn settlement alone does not establish Recovery Task completion/,
+    /--stop-observer <terminal-id>/,
+    /stop the prior Terminal before restarting observation of the same Recovery Thread/,
+    /Stop all remaining owned Observers/,
+  ])
+    assert.match(supervisorRole, contract);
+  const identityError =
+    /Verify the invoking Thread, owning Project and Full Access mode/;
+  const capabilityError =
+    /Verify the top-level Supervisor in Full Access mode and its inherited provider/;
+  const contextError =
+    /Supply exception context and absolute affected resource paths/;
+  const provider = request.capabilities.providers[0];
+  const invalidProvider = (changes) => ({
+    capabilities: {
+      ...request.capabilities,
+      providers: [{ ...provider, ...changes }],
+    },
+  });
+  for (const [invalid, diagnostic] of [
+    [{ thread: { ...request.thread, runtimeMode: "auto" } }, identityError],
+    [
+      { thread: { ...request.thread, parentThreadId: "other" } },
+      capabilityError,
+    ],
+    [
+      { thread: { ...request.thread, worktreePath: checkout } },
+      capabilityError,
+    ],
+    [
+      { thread: { ...request.thread, worktreePath: undefined } },
+      capabilityError,
+    ],
+    [{ thread: { ...request.thread, archived: true } }, capabilityError],
+    [{ thread: { ...request.thread, archived: undefined } }, capabilityError],
+    [{ thread: { ...request.thread, archived: "false" } }, capabilityError],
+    [
+      { capabilities: { ...request.capabilities, parentThreadId: "other" } },
+      capabilityError,
+    ],
+    [
+      { capabilities: { ...request.capabilities, providers: [] } },
+      capabilityError,
+    ],
+    [
+      { capabilities: { ...request.capabilities, providers: {} } },
+      capabilityError,
+    ],
+    [
+      { capabilities: { ...request.capabilities, providers: undefined } },
+      capabilityError,
+    ],
+    [
+      {
+        capabilities: {
+          ...request.capabilities,
+          inheritedProviderInstanceId: undefined,
+        },
+      },
+      capabilityError,
+    ],
+    [
+      {
+        capabilities: {
+          ...request.capabilities,
+          inheritedProviderInstanceId: "",
+        },
+      },
+      capabilityError,
+    ],
+    [invalidProvider({ runtimeModes: "full-access" }), capabilityError],
+    [invalidProvider({ runtimeModes: undefined }), capabilityError],
+    [invalidProvider({ runtimeModes: ["auto"] }), capabilityError],
+    [invalidProvider({ canRunChildTask: false }), capabilityError],
+    [invalidProvider({ canRunChildTask: undefined }), capabilityError],
+    [{ project: { ...request.project, id: "other" } }, identityError],
+    [{ exception: "" }, contextError],
+    [{ resourcePaths: ["relative"] }, contextError],
   ]) {
     const refused = await prepare({ ...request, ...invalid });
     assert.notEqual(refused.code, 0, refused.output);
+    assert.match(refused.output, diagnostic);
+    assert.doesNotMatch(
+      refused.output,
+      /"workspaceStrategy"|"clientRequestId"|"message":/,
+    );
   }
 });
 
@@ -1879,198 +1970,6 @@ function recordSupervisorWake(args, wakes) {
   };
 }
 
-// The Terminal fixture owns independent subprocesses. Advance only the
-// Observer's polling delay, leaving MCP and actual Core Run timing intact.
-async function startObservedTerminal(cli, launch, id) {
-  const clock = join(launch, "clock-" + id);
-  await mkdir(clock);
-  let child, exited;
-  const finished = cli(
-    [
-      "observe",
-      "--project",
-      "demo",
-      "--thread",
-      "recovery-" + id,
-      "--run",
-      "initial-" + id,
-    ],
-    {
-      control: (process) => {
-        child = process;
-      },
-      timeout: 90_000,
-      env: {
-        T3CODE_THREAD_ID: "supervisor-" + id,
-        NODE_OPTIONS: `--import=${new URL("./fixtures/observer-clock.mjs", import.meta.url).href}`,
-        OBSERVER_CLOCK: clock,
-      },
-    },
-  ).then((result) => {
-    exited = result;
-    return result;
-  });
-  void finished.catch(() => {});
-  return {
-    get pid() {
-      return child.pid;
-    },
-    async poll(number) {
-      const file = join(clock, "sleep-" + number);
-      const end = Date.now() + 35_000;
-      while (!existsSync(file) && Date.now() < end) {
-        assert.equal(exited, undefined, exited?.output);
-        await new Promise((resolve) => setTimeout(resolve, 30));
-      }
-      assert.ok(
-        existsSync(file),
-        `Observer ${id} did not finish poll ${number}`,
-      );
-      assert.equal(await readFile(file, "utf8"), "5000");
-    },
-    advance: (number) => writeFile(join(clock, "advance-" + number), ""),
-    async stop() {
-      child.kill("SIGTERM");
-      const result = await finished;
-      assert.ok(
-        result.code === 0 ||
-          (process.platform === "win32" && result.code === null),
-        result.output,
-      );
-    },
-    async dispose() {
-      if (child && !exited) child.kill("SIGTERM");
-      await finished.catch(() => {});
-    },
-  };
-}
-
-function recoveryLifecycle(cli, launch, checkout) {
-  const recoveryWakes = [],
-    recoveryOperations = [];
-  const recoveryRuns = new Map(
-    ["a", "b"].map((id) => [
-      id,
-      [{ runId: "initial-" + id, ordinal: 1, status: "completed" }],
-    ]),
-  );
-  const observers = [];
-  return {
-    matches: (args) => /^(recovery|supervisor)-[ab]$/.test(args.threadId ?? ""),
-    respond(name, args) {
-      recoveryOperations.push({ name, threadId: args.threadId });
-      const id = args.threadId.at(-1);
-      if (name === "t3_thread_read") {
-        const runs = args.threadId.startsWith("recovery")
-          ? recoveryRuns.get(id)
-          : [];
-        return workerSnapshot(
-          checkout,
-          {
-            threadId: args.threadId,
-            latestRunId: runs[0]?.runId ?? null,
-            runCount: runs.length,
-            link: "t3code://thread/" + args.threadId,
-          },
-          runs,
-        );
-      }
-      if (name === "t3_queue") return { items: [], nextCursor: null };
-      if (name === "t3_thread_send" && args.threadId.startsWith("supervisor")) {
-        const receipt = recordSupervisorWake(args, recoveryWakes);
-        assert.equal(recoveryWakes.at(-1).threadId, "recovery-" + id);
-        return { ...receipt, threadId: args.threadId };
-      }
-      assert.fail(`Unexpected Recovery operation ${name}`);
-    },
-    async beforeExit() {
-      // The completed Core Run has finished all Git work; only the exit
-      // acknowledgement remains. Give the disposable checkout a GitHub identity.
-      execFileSync("git", [
-        "-C",
-        checkout,
-        "remote",
-        "set-url",
-        "origin",
-        "https://github.com/fixture/repo.git",
-      ]);
-      observers.push(await startObservedTerminal(cli, launch, "a"));
-      observers.push(await startObservedTerminal(cli, launch, "b"));
-      const [a, b] = observers;
-      assert.notEqual(a.pid, b.pid);
-      await Promise.all([a.poll(1), b.poll(1)]);
-      assert.deepEqual(recoveryWakes.map((w) => w.runId).sort(), [
-        "initial-a",
-        "initial-b",
-      ]);
-    },
-    async afterExit() {
-      const [a, b] = observers;
-      // Advance both Observers only after the actual Runner subprocess exits.
-      for (const id of ["a", "b"])
-        recoveryRuns
-          .get(id)
-          .unshift({ runId: "repair-" + id, ordinal: 2, status: "failed" });
-      await Promise.all([a.advance(1), b.advance(1)]);
-      await Promise.all([a.poll(2), b.poll(2)]);
-      assert.deepEqual(recoveryWakes.map((w) => w.runId).sort(), [
-        "initial-a",
-        "initial-b",
-        "repair-a",
-        "repair-b",
-      ]);
-      await a.stop();
-      const aOperations = recoveryOperations.filter((op) =>
-        op.threadId.endsWith("-a"),
-      );
-      recoveryRuns
-        .get("a")
-        .unshift({ runId: "stopped-a", ordinal: 3, status: "completed" });
-      recoveryRuns
-        .get("b")
-        .unshift({ runId: "last-b", ordinal: 3, status: "completed" });
-      await b.advance(2);
-      await b.poll(3);
-      assert.deepEqual(
-        recoveryOperations.filter((op) => op.threadId.endsWith("-a")),
-        aOperations,
-      );
-      assert.equal(recoveryWakes.at(-1).runId, "last-b");
-      await b.stop();
-      const expectedPoll = [
-        "t3_thread_read",
-        "t3_queue",
-        "t3_thread_read",
-        "t3_thread_send",
-      ];
-      const calls = (id) =>
-        recoveryOperations
-          .filter((op) => op.threadId.endsWith("-" + id))
-          .map((op) => op.name);
-      assert.deepEqual(calls("a"), [
-        "t3_thread_read",
-        ...expectedPoll,
-        ...expectedPoll,
-      ]);
-      assert.deepEqual(calls("b"), [
-        "t3_thread_read",
-        ...expectedPoll,
-        ...expectedPoll,
-        ...expectedPoll,
-      ]);
-      assert.deepEqual(
-        recoveryWakes
-          .filter((w) => w.threadId === "recovery-b")
-          .map((w) => w.runId),
-        ["initial-b", "repair-b", "last-b"],
-      );
-    },
-    async dispose() {
-      await Promise.all(observers.map((observer) => observer.dispose()));
-    },
-  };
-}
-
 async function installedWorkerDelivery({
   failure,
   sendReceiptOverride,
@@ -2083,7 +1982,11 @@ async function installedWorkerDelivery({
   const { checkout, worktree } = await gitFixture(home, launch);
   const wakes = [];
   const lifecycle = observerLifecycle
-    ? recoveryLifecycle(cli, launch, checkout)
+    ? recoveryLifecycle(cli, launch, checkout, packageRoot, {
+        workerSnapshot,
+        recordSupervisorWake,
+        runSkillHelper,
+      })
     : undefined;
   const stateFile = join(launch, "fixture.json");
   const gh = join(launch, "gh.mjs");
@@ -2110,7 +2013,7 @@ async function installedWorkerDelivery({
   const server = await adapterProject(
     launch,
     async (name, args) => {
-      if (lifecycle?.matches(args)) return lifecycle.respond(name, args);
+      if (lifecycle?.matches(name, args)) return lifecycle.respond(name, args);
 
       if (name === "t3_thread_read") {
         assert.ok(["launcher", "worker"].includes(args.threadId));
@@ -2467,7 +2370,7 @@ async function installedWorkerDelivery({
       "Issue Runner fixture",
     );
     await client.connect(transport, { timeout: 10_000 });
-    if (intervention) {
+    if (intervention || observerLifecycle) {
       native = new Client({ name: "native-fixture", version: "1" });
       await native.connect(
         new StreamableHTTPClientTransport(new URL(server.endpoint), {
@@ -2881,7 +2784,7 @@ async function installedWorkerDelivery({
       ],
     );
     assert.equal(completed.issues[0].outcome, "no_change");
-    await lifecycle?.beforeExit();
+    await lifecycle?.beforeExit(nativeTool);
 
     assert.equal(
       (await tool("endRun", { runId: completed.run.runId })).isError,
@@ -2901,7 +2804,7 @@ async function installedWorkerDelivery({
     }
     assert.equal(JSON.parse(await readFile(stateFile, "utf8")).closed, true);
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
-    await lifecycle?.afterExit();
+    await lifecycle?.afterExit(nativeTool);
   } finally {
     await lifecycle?.dispose();
     child?.kill();
@@ -2986,6 +2889,14 @@ test("installed Observer validates CLI identity and rejects a different configur
       assert.notEqual(result.code, 0);
       assert.match(result.output, /Supervisor's T3 integrated terminal/);
     }
+    const wrongSupervisor = await observe([
+      ...args,
+      "--supervisor",
+      "other-supervisor",
+    ]);
+    assert.notEqual(wrongSupervisor.code, 0);
+    assert.match(wrongSupervisor.output, /Supervisor's T3 integrated terminal/);
+    assert.deepEqual(operations, []);
     await save(otherCheckout, "fixture/repo");
     const wrongCheckout = await observe(args);
     assert.notEqual(wrongCheckout.code, 0);

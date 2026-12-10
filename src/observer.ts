@@ -26,7 +26,7 @@ import {
 } from "./native-thread.js";
 
 const usage =
-  "Usage: issue-runner-t3 observe --project <key> --thread <recovery-thread-id> --run <native-run-id>";
+  "Usage: issue-runner-t3 observe --project <key> --thread <recovery-thread-id> --run <native-run-id> [--supervisor <supervisor-thread-id>]";
 
 export async function observeCommand(args: string[]) {
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
@@ -39,21 +39,27 @@ export async function observeCommand(args: string[]) {
       project: { type: "string" },
       thread: { type: "string" },
       run: { type: "string" },
+      supervisor: { type: "string" },
     },
     tokens: true,
   });
-  const { project, thread, run } = values;
+  const { project, thread, run, supervisor } = values;
   if (
-    tokens.length !== 3 ||
+    tokens.length !== (supervisor === undefined ? 3 : 4) ||
     !project ||
     !/^[A-Za-z0-9._-]+$/u.test(project) ||
     [".", ".."].includes(project) ||
     !nativeId(thread) ||
-    !nativeId(run)
+    !nativeId(run) ||
+    (supervisor !== undefined && !nativeId(supervisor))
   )
     throw new Error(usage);
   const supervisorId = process.env.T3CODE_THREAD_ID;
-  if (!nativeId(supervisorId) || supervisorId === thread)
+  if (
+    !nativeId(supervisorId) ||
+    supervisorId === thread ||
+    (supervisor !== undefined && supervisorId !== supervisor)
+  )
     throw new Error(
       "Start the Observer from its Supervisor's T3 integrated terminal.",
     );

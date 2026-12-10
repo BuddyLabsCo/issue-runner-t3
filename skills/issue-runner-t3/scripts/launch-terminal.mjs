@@ -1,19 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const positiveIssue = (value) =>
   /^[1-9]\d*$/.test(value ?? "") && Number.isSafeInteger(Number(value));
 
+const safeId = (value) => /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value ?? "");
+const observerTerminalId = (threadId) =>
+  "issue-runner-observer-" +
+  createHash("sha256").update(threadId).digest("hex");
+
 function runnerCommand(projectKey, args) {
-  if (
-    !/^[A-Za-z0-9._-]+$/.test(projectKey ?? "") ||
-    [".", ".."].includes(projectKey)
-  ) {
-    throw new Error("Invalid Project key.");
-  }
   const noMerge = args.at(-1) === "--no-auto-merge";
   const [selector, number, ...rest] = noMerge ? args.slice(0, -1) : args;
   const valid =
@@ -86,21 +86,197 @@ async function rpc(socket, id, tag, payload) {
   return exit.value;
 }
 
+// The metadata subscription is read-only and never opens or restarts a PTY.
+async function terminalStatus(socket, identity) {
+  const id = randomUUID();
+  const snapshot = await waitFor(
+    socket,
+    "message",
+    (event) => {
+      const message = JSON.parse(event.data);
+      if (message.requestId !== id) return;
+      if (message._tag === "Exit")
+        throw new Error("Terminal metadata unavailable.");
+      if (message._tag === "Chunk")
+        return message.values?.find((value) => value?.type === "snapshot");
+    },
+    () =>
+      socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id,
+          tag: "subscribeTerminalMetadata",
+          payload: {},
+          headers: [],
+        }),
+      ),
+  );
+  socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+  if (
+    !Array.isArray(snapshot.terminals) ||
+    !snapshot.terminals.every(
+      (terminal) =>
+        typeof terminal?.threadId === "string" &&
+        terminal.threadId.trim() &&
+        typeof terminal.terminalId === "string" &&
+        terminal.terminalId.trim(),
+    )
+  )
+    throw new Error("Invalid Terminal metadata.");
+  const matches = snapshot.terminals.filter(
+    (terminal) =>
+      terminal.threadId === identity.threadId &&
+      terminal.terminalId === identity.terminalId,
+  );
+  if (!matches.length) return { ...identity, status: "absent" };
+  const [terminal] = matches;
+  if (
+    matches.length !== 1 ||
+    !["starting", "running", "exited", "error"].includes(terminal.status) ||
+    typeof terminal.hasRunningSubprocess !== "boolean" ||
+    (terminal.hasRunningSubprocess && terminal.status !== "running")
+  )
+    throw new Error("Invalid Observer Terminal status.");
+  return {
+    ...identity,
+    status: terminal.status,
+    hasRunningSubprocess: terminal.hasRunningSubprocess,
+  };
+}
+
+async function stopObserver(socket, identity) {
+  let status = await terminalStatus(socket, identity);
+  if (status.status === "absent" || status.status === "starting")
+    throw new Error(
+      "Observer termination is unconfirmed. Reconcile the exact Terminal before restarting.",
+    );
+  if (status.hasRunningSubprocess) {
+    await rpc(socket, "interrupt", "terminal.write", {
+      ...identity,
+      data: "\x03",
+    });
+    const deadline = Date.now() + 10_000;
+    do {
+      await delay(250);
+      status = await terminalStatus(socket, identity);
+    } while (status.hasRunningSubprocess && Date.now() < deadline);
+    if (
+      status.status === "absent" ||
+      status.hasRunningSubprocess ||
+      status.status === "starting"
+    )
+      throw new Error(
+        "Observer termination is unconfirmed. Reconcile the exact Terminal before restarting.",
+      );
+  }
+  await rpc(socket, "close", "terminal.close", {
+    ...identity,
+    deleteHistory: false,
+  });
+  if ((await terminalStatus(socket, identity)).status !== "absent")
+    throw new Error("Observer Terminal closure is unconfirmed.");
+  console.log(JSON.stringify({ ...identity, status: "closed" }));
+}
+
+function terminalOperation(threadId, projectKey, selector) {
+  const [action, target, runId, ...extra] = selector;
+  if (action === "--observe") {
+    if (
+      !safeId(target) ||
+      target === threadId ||
+      !safeId(runId) ||
+      extra.length
+    )
+      throw new Error(
+        "Supply exact Recovery Thread and initial Native Turn IDs.",
+      );
+    return {
+      action,
+      terminalId: observerTerminalId(target),
+      command: `issue-runner-t3 observe --project ${projectKey} --thread ${target} --run ${runId} --supervisor ${threadId}`,
+    };
+  }
+  if (["--observer-status", "--stop-observer"].includes(action)) {
+    if (
+      selector.length !== 2 ||
+      !/^issue-runner-observer-[a-f0-9]{64}$/.test(target ?? "")
+    )
+      throw new Error("Supply the exact Observer Terminal ID.");
+    return { action, terminalId: target };
+  }
+  return {
+    command: runnerCommand(projectKey, selector),
+    terminalId: `issue-runner-${randomUUID()}`,
+  };
+}
+
+async function operateTerminal(socket, identity, { action, command, cwd }) {
+  const { threadId, terminalId } = identity;
+  if (action === "--observer-status") {
+    console.log(JSON.stringify(await terminalStatus(socket, identity)));
+    return;
+  }
+  if (action === "--stop-observer") {
+    await stopObserver(socket, identity);
+    return;
+  }
+  if (action === "--observe") {
+    console.log(`Observer Terminal ${terminalId}`);
+    if ((await terminalStatus(socket, identity)).status !== "absent")
+      throw new Error(
+        "Observer Terminal already exists. Reconcile it before restarting.",
+      );
+  }
+  const opened = await rpc(socket, "1", "terminal.open", {
+    threadId,
+    terminalId,
+    cwd,
+    stopOnSettle: false,
+  });
+  if (
+    opened?.threadId !== threadId ||
+    opened.terminalId !== terminalId ||
+    opened.status !== "running" ||
+    realpathSync(opened.cwd) !== cwd
+  ) {
+    throw new Error("T3 did not open the expected terminal.");
+  }
+  try {
+    await rpc(socket, "2", "terminal.write", {
+      ...identity,
+      data: `${command}\r`,
+    });
+  } catch {
+    throw new Error(
+      `${action ? "Observer" : "Runner"} command was not acknowledged. Inspect the terminal before retrying (${terminalId}).`,
+    );
+  }
+  console.log(
+    `${action ? "Observer" : "Runner"} command sent to T3 terminal ${terminalId}.`,
+  );
+}
+
 async function main() {
   const [threadId, launchDirectory, projectKey, ...selector] =
     process.argv.slice(2);
-  if (
-    !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(threadId ?? "") ||
-    !launchDirectory ||
-    !isAbsolute(launchDirectory)
-  ) {
+  if (!safeId(threadId) || !launchDirectory || !isAbsolute(launchDirectory)) {
     throw new Error(
-      "Usage: launch-terminal.mjs <threadId> <launchDirectory> <projectKey> <selector> [--no-auto-merge]",
+      "Usage: launch-terminal.mjs <threadId> <launchDirectory> <projectKey> <selector | --observe threadId runId | --observer-status terminalId | --stop-observer terminalId>",
     );
   }
-  const command = runnerCommand(projectKey, selector);
-  const cwd = realpathSync(launchDirectory);
-  if (!statSync(join(cwd, projectKey, "config.yaml")).isFile())
+  if (
+    !/^[A-Za-z0-9._-]+$/.test(projectKey ?? "") ||
+    [".", ".."].includes(projectKey)
+  )
+    throw new Error("Invalid Project key.");
+  const { action, command, terminalId } = terminalOperation(
+    threadId,
+    projectKey,
+    selector,
+  );
+  const identity = { threadId, terminalId };
+  const cwd = command && realpathSync(launchDirectory);
+  if (cwd && !statSync(join(cwd, projectKey, "config.yaml")).isFile())
     throw new Error("Project config.yaml is missing.");
 
   const baseDir = resolve(process.env.T3CODE_HOME || join(homedir(), ".t3"));
@@ -147,6 +323,7 @@ async function main() {
       "issue",
       "--scope",
       "terminal:operate",
+      ...(action ? ["--scope", "terminal:read"] : []),
       "--ttl",
       "5m",
       "--token-only",
@@ -187,35 +364,9 @@ async function main() {
   } catch {
     throw new Error("Cannot connect to the T3 WebSocket.");
   }
-  const terminalId = `issue-runner-${randomUUID()}`;
   try {
     await waitFor(socket, "open", () => true);
-    const opened = await rpc(socket, "1", "terminal.open", {
-      threadId,
-      terminalId,
-      cwd,
-      stopOnSettle: false,
-    });
-    if (
-      opened?.threadId !== threadId ||
-      opened.terminalId !== terminalId ||
-      opened.status !== "running" ||
-      realpathSync(opened.cwd) !== cwd
-    ) {
-      throw new Error("T3 did not open the expected terminal.");
-    }
-    try {
-      await rpc(socket, "2", "terminal.write", {
-        threadId,
-        terminalId,
-        data: `${command}\r`,
-      });
-    } catch {
-      throw new Error(
-        `Runner command was not acknowledged. Inspect the terminal before retrying (${terminalId}).`,
-      );
-    }
-    console.log(`Runner command sent to T3 terminal ${terminalId}.`);
+    await operateTerminal(socket, identity, { action, command, cwd });
   } finally {
     socket.close();
   }
