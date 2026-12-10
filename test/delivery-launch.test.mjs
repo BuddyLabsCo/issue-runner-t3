@@ -411,3 +411,77 @@ test("an unadvertised or mismatched capability snapshot cannot authorize deliver
   );
   assert.equal(await readFile(configPath, "utf8"), original);
 });
+
+test("invalid T3 terminal settings are rejected before saving a draft", async (t) => {
+  const {
+    request,
+    config,
+    original,
+    configPath,
+    tracker,
+    authorize,
+    authorized,
+  } = await fixture(t);
+  const cases = [
+    [
+      { pauseGuidance: "yes" },
+      /terminalPlugins\.pauseGuidance must be a boolean/,
+    ],
+    [
+      { enhancements: { retryLimit: -1 } },
+      /retryLimit must be a nonnegative integer/,
+    ],
+    [
+      { enhancements: { handoffRecoveryDelaySeconds: -1 } },
+      /handoffRecoveryDelaySeconds must be finite nonnegative seconds/,
+    ],
+    [{ enhancements: { logLevel: "debug" } }, /logLevel must be error or info/],
+  ];
+  for (const [settings, error] of cases) {
+    const draft = {
+      ...config,
+      terminalPlugins: { ...config.terminalPlugins, ...settings },
+    };
+    await assert.rejects(
+      () =>
+        prepareDelivery(
+          {
+            ...request,
+            originalConfigYaml: original,
+            configYaml: stringify(draft),
+          },
+          tracker,
+          authorize,
+        ),
+      config.platformAdapter === undefined ? error : /Use platformAdapter/,
+    );
+    assert.equal(await readFile(configPath, "utf8"), original);
+  }
+  assert.deepEqual(authorized, []);
+  if (config.terminalPlugins !== undefined) {
+    const draft = {
+      ...config,
+      terminalPlugins: {
+        ...config.terminalPlugins,
+        pauseGuidance: false,
+        enhancements: {
+          retryLimit: 0,
+          handoffRecoveryDelaySeconds: 0.25,
+          logLevel: "info",
+        },
+      },
+    };
+    const launch = await prepareDelivery(
+      {
+        ...request,
+        originalConfigYaml: original,
+        configYaml: stringify(draft),
+      },
+      tracker,
+      authorize,
+    );
+    const saved = await readFile(configPath, "utf8");
+    assert.deepEqual(parse(saved).terminalPlugins, draft.terminalPlugins);
+    assert.ok(launch.message.includes(saved));
+  }
+});

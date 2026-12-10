@@ -17,6 +17,10 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMap, parseDocument } from "yaml";
 import { callMcp } from "../../../dist/authorization.js";
 import { normalizeEndpoint } from "../../../dist/credentials.js";
+import {
+  enhancementSettings,
+  pauseGuidanceEnabled,
+} from "../../../dist/t3-config.js";
 
 const positiveIssue = (number) => Number.isSafeInteger(number) && number > 0;
 
@@ -379,6 +383,10 @@ export async function prepareDelivery(
     );
   if (config.platformAdapter !== undefined && effective.has("terminalPlugins"))
     throw new Error("Use platformAdapter with Core 2.0, not terminalPlugins.");
+  if (config.platformAdapter === undefined) {
+    pauseGuidanceEnabled(endpointSettings?.pauseGuidance);
+    enhancementSettings(endpointSettings?.enhancements);
+  }
   await authorize(normalizeEndpoint(endpointSettings?.mcpUrl), thread);
   const command = `issue-runner-t3 run --project=${projectKey} ${selected.args.join(" ")}`;
   const roleDefinitionPath = fileURLToPath(

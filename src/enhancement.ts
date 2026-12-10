@@ -10,6 +10,7 @@ import {
 } from "issue-runner-core/terminal";
 import { callMcp } from "./authorization.js";
 import { boundTabs } from "./terminal.js";
+import { enhancementSettings } from "./t3-config.js";
 
 export const contractVersion = enhancementContractVersion;
 
@@ -45,27 +46,7 @@ export const createEnhancement: EnhancementModule["createEnhancement"] = async (
   context,
   config,
 ) => {
-  const settings = config === undefined ? {} : record(config);
-  const retryLimit =
-    settings.retryLimit === undefined ? 3 : settings.retryLimit;
-  const delay =
-    settings.handoffRecoveryDelaySeconds === undefined
-      ? 120
-      : settings.handoffRecoveryDelaySeconds;
-  const logLevel =
-    settings.logLevel === undefined ? "error" : settings.logLevel;
-  if (
-    typeof retryLimit !== "number" ||
-    !Number.isInteger(retryLimit) ||
-    retryLimit < 0
-  )
-    throw new Error("retryLimit must be a nonnegative integer.");
-  if (typeof delay !== "number" || !Number.isFinite(delay) || delay < 0)
-    throw new Error(
-      "handoffRecoveryDelaySeconds must be finite nonnegative seconds.",
-    );
-  if (logLevel !== "error" && logLevel !== "info")
-    throw new Error("logLevel must be error or info.");
+  const { retryLimit, delay, logLevel } = enhancementSettings(config);
   return new T3Enhancement(
     io,
     context,

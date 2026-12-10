@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { callMcp } from "./authorization.js";
+import { pauseGuidanceEnabled } from "./t3-config.js";
 
 const confirmation =
   /(?:Enter to retry, (?:s to skip [^\n]+, )?q\/EOF to cancel\. Other input is unsupported\.|^(?:\[Operator Pause\] [^\n]+: )?Enter to restart the entire [^\n]+, or q to exit Runner\.|^\[Enhancement Pause\] [\s\S]*\nEnter to continue\. Other input is unsupported\.)\n$/;
@@ -14,12 +15,10 @@ type Wait = {
 export function startPauseGuidance(
   endpoint: string,
   launcherId: string,
-  enabled: unknown = true,
+  enabled?: unknown,
   { input, output } = { input: process.stdin, output: process.stdout },
 ): () => void {
-  if (typeof enabled !== "boolean")
-    throw new Error("terminalPlugins.pauseGuidance must be a boolean.");
-  if (!enabled) return () => {};
+  if (!pauseGuidanceEnabled(enabled)) return () => {};
 
   const template = readFileSync(
     new URL("../prompts/runner-pause-guidance.md", import.meta.url),
