@@ -2,12 +2,29 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import timers from "node:timers/promises";
 import "node:path";
 import "node:os";
 
 const record = (value) =>
   appendFileSync(process.env.RPC_LOG, `${JSON.stringify(value)}\n`);
 const mode = process.env.RPC_MODE;
+const uncertainInterrupt = [
+  "interrupt-continues",
+  "interrupt-disappears",
+  "interrupt-starting",
+].includes(mode);
+if (mode === "interrupt-continues") {
+  // Advance only the shutdown polling clock; leave RPC timeouts untouched.
+  let now = Date.now();
+  const sleep = timers.setTimeout;
+  Date.now = () => now;
+  timers.setTimeout = async (ms, value, options) => {
+    if (ms !== 250) return sleep(ms, value, options);
+    now += ms;
+    return value;
+  };
+}
 // Exercise command selection without changing the fixture's native filesystem paths.
 if (process.env.RPC_PLATFORM)
   Object.defineProperty(process, "platform", {
@@ -48,6 +65,7 @@ globalThis.fetch = async (url, options) => {
 
 function readTerminalMetadata() {
   const sessions = new Map();
+  let interrupted = false;
   for (const operation of readFileSync(process.env.RPC_LOG, "utf8")
     .trim()
     .split("\n")
@@ -61,12 +79,33 @@ function readTerminalMetadata() {
         status: "running",
         hasRunningSubprocess: false,
       });
-    if (operation.tag === "terminal.write")
-      sessions.get(key).hasRunningSubprocess = fields.data !== "\x03";
+    if (operation.tag === "terminal.write") {
+      const interrupt = fields.data === "\x03";
+      if (interrupt) interrupted = true;
+      sessions.get(key).hasRunningSubprocess =
+        !interrupt || operation.subprocessContinues === true;
+    }
     if (operation.tag === "terminal.close" && !operation.retained)
       sessions.delete(key);
   }
-  const terminals = [...sessions.values()];
+  return observedMetadata([...sessions.values()], interrupted);
+}
+
+function observedMetadata(terminals, interrupted) {
+  if (
+    mode === "absent-observer" ||
+    (mode === "interrupt-disappears" && interrupted)
+  )
+    return [];
+  if (
+    (mode === "starting-observer" ||
+      (mode === "interrupt-starting" && interrupted)) &&
+    terminals[0]
+  )
+    Object.assign(terminals[0], {
+      status: "starting",
+      hasRunningSubprocess: false,
+    });
   if (mode === "malformed-status" && terminals[0])
     delete terminals[0].hasRunningSubprocess;
   if (mode === "exited-observer" && terminals[0])
@@ -118,6 +157,11 @@ globalThis.WebSocket = class extends EventTarget {
     record({
       ...request,
       ...(rejected ? { rejected: true } : {}),
+      ...(uncertainInterrupt &&
+      tag === "terminal.write" &&
+      payload.data === "\x03"
+        ? { subprocessContinues: true }
+        : {}),
       ...(mode === "keep-open" && tag === "terminal.close"
         ? { retained: true }
         : {}),

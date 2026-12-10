@@ -326,3 +326,73 @@ test("an exited Observer is reconciled before restarting the same Recovery Threa
     [id, id],
   );
 });
+
+test("Observer shutdown requires positive termination evidence before closing the Terminal", async (t) => {
+  for (const [mode, interruptCount, snapshots] of [
+    ["absent-observer", 0, 1],
+    ["starting-observer", 0, 1],
+    ["interrupt-continues", 1, 41],
+    ["interrupt-disappears", 1, 2],
+    ["interrupt-starting", 1, 2],
+  ]) {
+    await t.test(mode, async (t) => {
+      const { run, calls } = await fixture(t);
+      const launched = run(["--observe", "recovery", "initial"]);
+      assert.equal(launched.status, 0, launched.stderr);
+      const id = launched.stdout.match(
+        /Observer Terminal (issue-runner-observer-[a-f0-9]{64})/,
+      )[1];
+      const before = (await calls()).length;
+      const stopped = run(["--stop-observer", id], mode);
+      assert.equal(stopped.status, 1, stopped.stderr);
+      assert.match(
+        stopped.stderr,
+        /Observer termination is unconfirmed\. Reconcile the exact Terminal before restarting\./,
+      );
+      assert.doesNotMatch(stopped.stdout, /"status"\s*:\s*"closed"/);
+      const operations = (await calls()).slice(before);
+      assert.equal(
+        operations.filter((call) => call.tag === "subscribeTerminalMetadata")
+          .length,
+        snapshots,
+      );
+      assert.deepEqual(
+        operations
+          .filter((call) => call.tag === "terminal.write")
+          .map((call) => call.payload),
+        Array.from({ length: interruptCount }, () => ({
+          threadId: "current-thread",
+          terminalId: id,
+          data: "\x03",
+        })),
+      );
+      assert.equal(
+        operations.filter((call) => call.tag === "terminal.close").length,
+        0,
+      );
+
+      // A subsequent authoritative snapshot can reconcile the uncertainty.
+      const status = run(["--observer-status", id]);
+      assert.equal(status.status, 0, status.stderr);
+      assert.deepEqual(JSON.parse(status.stdout), {
+        threadId: "current-thread",
+        terminalId: id,
+        status: "running",
+        hasRunningSubprocess: true,
+      });
+      const reconciled = run(["--stop-observer", id]);
+      assert.equal(reconciled.status, 0, reconciled.stderr);
+      assert.deepEqual(JSON.parse(reconciled.stdout), {
+        threadId: "current-thread",
+        terminalId: id,
+        status: "closed",
+      });
+      assert.deepEqual(
+        (await calls())
+          .filter((call) => call.tag === "terminal.close")
+          .map((call) => call.payload),
+        [{ threadId: "current-thread", terminalId: id, deleteHistory: false }],
+      );
+    });
+  }
+});
