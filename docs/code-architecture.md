@@ -33,7 +33,7 @@ This map describes where code belongs. The [Core integration contract](https://g
 | `src/credentials.ts` | Normalize endpoint URLs, store credentials privately per endpoint, and enforce token expiry and granted scope. |
 | `src/oauth.ts` | Implement OAuth client registration, PKCE, browser authorization, loopback callback and token exchange. Pass the resulting credential to the credential store. |
 | `skills/issue-runner-t3/` | Guide the operator through prerequisites, Project configuration, prompt review and Run selection. Launch a native Supervisor with the installed Markdown role and authorized Delivery Task context. Keep conversational workflows out of the Runner CLI. |
-| `skills/issue-runner-t3/scripts/` | Prepare the effective configuration and native Supervisor launch inputs; the Supervisor owns Runner Terminal operations. Keep Skill helpers separate from the task adapter. |
+| `skills/issue-runner-t3/scripts/` | Verify Project identity and Worker profiles, draft and initialize approved Core configuration and User Prompts, and prepare native Supervisor launch inputs. The Supervisor owns Runner Terminal operations. Keep Skill helpers separate from the task adapter. |
 | `scripts/release/` | Prepare release proposals, validate packed artifacts, publish releases and recover incomplete publication stages. GitHub Actions supplies event identity and credentials. |
 | `test/` | Verify installed CLI behavior, the adapter contract and Skill helpers. Keep simulated external interfaces under `fixtures/`. |
 | `test/release/` | Verify workflow configuration and release-script behavior using disposable Git repositories and GitHub/npm substitutes in `test/fixtures/`. |

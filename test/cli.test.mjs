@@ -109,6 +109,13 @@ async function cliFixture() {
   const launch = await mkdtemp(join(root, "launch-"));
   return { home, launch, cli: runInstalledCli.bind(null, home, launch) };
 }
+
+function runSkillHelper(cli, bundle, script, input) {
+  return cli([], {
+    entry: join(bundle, "skills", "issue-runner-t3", "scripts", script),
+    control: (child) => child.stdin.end(JSON.stringify(input)),
+  });
+}
 after(async () => {
   if (root) await rm(root, { recursive: true, force: true });
 });
@@ -380,16 +387,7 @@ test("installed Skill validates Core configuration and effective endpoint before
     selection: { kind: "document" },
   };
   const prepare = (input) =>
-    cli([], {
-      entry: join(
-        alias,
-        "skills",
-        "issue-runner-t3",
-        "scripts",
-        "prepare-delivery.mjs",
-      ),
-      control: (child) => child.stdin.end(JSON.stringify(input)),
-    });
+    runSkillHelper(cli, alias, "prepare-delivery.mjs", input);
   const result = await prepare(request);
   assert.equal(result.code, 0, result.output);
   const args = JSON.parse(result.output);
@@ -1128,6 +1126,265 @@ test("custom-only browser login and status preserve private endpoint credentials
   } finally {
     await server.close();
   }
+});
+
+async function projectInitFixture() {
+  const { cli, home, launch } = await cliFixture();
+  const { checkout } = await gitFixture(home, launch);
+  execFileSync(
+    "git",
+    ["remote", "set-url", "origin", "https://github.com/fixture/demo.git"],
+    { cwd: checkout },
+  );
+  const worktree = join(launch, "invoking-worktree");
+  execFileSync("git", ["worktree", "add", "--detach", worktree], {
+    cwd: checkout,
+  });
+  const launchDirectory = join(home, ".issue-runner-t3", "runner");
+  const projectDirectory = join(launchDirectory, "demo");
+  const configPath = join(projectDirectory, "config.yaml");
+  const request = {
+    project: { id: "project", workspaceRoot: checkout },
+    thread: {
+      threadId: "invoker",
+      projectId: "project",
+      runtimeMode: "full-access",
+      worktreePath: worktree,
+    },
+    capabilities: {
+      ...deliveryCapabilities("invoker"),
+      inheritedProviderInstanceId: "fixture",
+      inheritedModel: "current",
+      inheritedOptions: [{ id: "effort", value: "high" }],
+    },
+    launchDirectory,
+  };
+  const init = (input) =>
+    runSkillHelper(cli, packageRoot, "initialize-project.mjs", input);
+  return {
+    checkout,
+    launchDirectory,
+    projectDirectory,
+    configPath,
+    request,
+    init,
+  };
+}
+
+test("installed Skill drafts and initializes an approved Core Project without overwriting it", async () => {
+  const {
+    checkout,
+    launchDirectory,
+    projectDirectory,
+    configPath,
+    request,
+    init,
+  } = await projectInitFixture();
+  const result = await init(request);
+  assert.equal(result.code, 0, result.output);
+  const draft = JSON.parse(result.output);
+  assert.equal(draft.status, "draft");
+  assert.equal(draft.projectDirectory, projectDirectory);
+  await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
+  const config = parse(draft.configYaml);
+  assert.equal(config.repository, "fixture/demo");
+  assert.equal(config.checkout, await realpath(checkout));
+  assert.equal(config.platformAdapter.mcpUrl, "http://127.0.0.1:3773/mcp");
+  assert.deepEqual(Object.keys(config.agents).sort(), [
+    "ciRepair",
+    "conflictRepair",
+    "documentation",
+    "implement",
+    "review",
+  ]);
+  for (const profile of Object.values(config.agents)) {
+    assert.equal(
+      profile.start,
+      "t3 start --provider fixture --model current --option effort=high",
+    );
+    assert.equal(profile.resume, "t3 resume {sessionref}");
+  }
+  const templateRoot = join(
+    packageRoot,
+    "node_modules",
+    "issue-runner-core",
+    "templates",
+  );
+  const defaults = parse(
+    await readFile(join(templateRoot, "config.yaml"), "utf8"),
+  );
+  assert.deepEqual(config, {
+    ...defaults,
+    repository: config.repository,
+    checkout: config.checkout,
+    agents: config.agents,
+    platformAdapter: config.platformAdapter,
+  });
+  for (const role of ["implement", "review", "documentation"]) {
+    assert.equal(
+      draft.prompts[role],
+      await readFile(join(templateRoot, "prompts", role + ".md"), "utf8"),
+    );
+  }
+  config.agents.review.start = "t3 start --provider fixture --model new";
+  config.workflow.review = false;
+  config.workflow.docMaintainTriggerLabel = "needs-docs";
+  config.maxBatchSize = 4;
+  config.codeHost.adminMerge = true;
+  draft.configYaml = stringify(config);
+  draft.prompts.implement = "Approved implementation prompt.\n";
+  const initialized = await init({ ...request, approvedDraft: draft });
+  assert.equal(initialized.code, 0, initialized.output);
+  assert.equal(JSON.parse(initialized.output).status, "initialized");
+  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
+  for (const [role, prompt] of Object.entries(draft.prompts)) {
+    assert.equal(
+      await readFile(join(projectDirectory, "prompts", role + ".md"), "utf8"),
+      prompt,
+    );
+  }
+  const inspected = await init(request);
+  assert.equal(inspected.code, 0, inspected.output);
+  assert.deepEqual(JSON.parse(inspected.output), {
+    ...draft,
+    status: "existing",
+  });
+  const refused = await init({
+    ...request,
+    approvedDraft: {
+      ...draft,
+      configYaml: stringify({ ...config, maxBatchSize: 5 }),
+    },
+  });
+  assert.notEqual(refused.code, 0);
+  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
+  for (const [role, prompt] of Object.entries(draft.prompts)) {
+    assert.equal(
+      await readFile(join(projectDirectory, "prompts", role + ".md"), "utf8"),
+      prompt,
+    );
+  }
+  const reviewPath = join(projectDirectory, "prompts", "review.md");
+  await rename(reviewPath, reviewPath + ".bak");
+  const partial = await init(request);
+  assert.notEqual(partial.code, 0);
+  assert.match(partial.output, /review.md/);
+  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
+  await assert.rejects(stat(reviewPath), { code: "ENOENT" });
+  assert.equal(
+    await readFile(reviewPath + ".bak", "utf8"),
+    draft.prompts.review,
+  );
+});
+
+test("invalid initialization proposals leave the Project untouched", async () => {
+  const { launchDirectory, request, init } = await projectInitFixture();
+  const mismatched = await init({
+    ...request,
+    thread: { ...request.thread, projectId: "unrelated" },
+  });
+  assert.notEqual(mismatched.code, 0);
+  assert.match(mismatched.output, /owning Project/);
+
+  const denied = await init({
+    ...request,
+    capabilities: { ...request.capabilities, runtimeMode: "approval-required" },
+  });
+  assert.notEqual(denied.code, 0);
+  assert.match(denied.output, /Full Access/);
+  request.mcpUrl = "http://127.0.0.1:4545/mcp/";
+  const result = await init(request);
+  assert.equal(result.code, 0, result.output);
+  const draft = JSON.parse(result.output);
+  const config = parse(draft.configYaml);
+  assert.equal(config.platformAdapter.mcpUrl, "http://127.0.0.1:4545/mcp");
+  const invalidProfile = structuredClone(config);
+  invalidProfile.agents.ciRepair.start =
+    "t3 start --provider fixture --model nonexistent";
+  const invalidResume = structuredClone(config);
+  invalidResume.agents.documentation.resume = "t3 resume sessionref";
+  for (const [candidate, error] of [
+    [
+      { ...draft, configYaml: stringify(invalidProfile) },
+      /Worker profile: ciRepair/,
+    ],
+    [
+      { ...draft, configYaml: stringify(invalidResume) },
+      /Worker profile: documentation/,
+    ],
+    [
+      { ...draft, configYaml: stringify({ ...config, maxBatchSize: 0 }) },
+      /maxBatchSize/,
+    ],
+    [
+      { ...draft, prompts: { ...draft.prompts, review: "" } },
+      /User Prompt: review.md/,
+    ],
+  ]) {
+    const rejected = await init({ ...request, approvedDraft: candidate });
+    assert.notEqual(rejected.code, 0);
+    assert.match(rejected.output, error);
+    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
+  }
+});
+
+test("initialization requires advertised Full Access on every selected Worker provider", async () => {
+  const { launchDirectory, request, init } = await projectInitFixture();
+  const result = await init(request);
+  assert.equal(result.code, 0, result.output);
+  const draft = JSON.parse(result.output);
+  const config = parse(draft.configYaml);
+  config.agents.review.start = "t3 start --provider other --model current";
+  for (const runtimeModes of [undefined, null, ["approval-required"]]) {
+    const provider = { ...request.capabilities.providers[0], runtimeModes };
+    const unverifiedDraft = await init({
+      ...request,
+      capabilities: { ...request.capabilities, providers: [provider] },
+    });
+    assert.notEqual(unverifiedDraft.code, 0, unverifiedDraft.output);
+    assert.match(unverifiedDraft.output, /Worker profile: implement/);
+    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
+
+    const unverifiedApproval = await init({
+      ...request,
+      capabilities: {
+        ...request.capabilities,
+        providers: [
+          ...request.capabilities.providers,
+          { ...provider, providerInstanceId: "other" },
+        ],
+      },
+      approvedDraft: { ...draft, configYaml: stringify(config) },
+    });
+    assert.notEqual(unverifiedApproval.code, 0, unverifiedApproval.output);
+    assert.match(unverifiedApproval.output, /Worker profile: review/);
+    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
+  }
+});
+
+test("initialization accepts only the effective endpoint verified for the request", async () => {
+  const { configPath, launchDirectory, request, init } =
+    await projectInitFixture();
+  request.mcpUrl = "http://127.0.0.1:4545/mcp/";
+  const result = await init(request);
+  assert.equal(result.code, 0, result.output);
+  const draft = JSON.parse(result.output);
+  const config = parse(draft.configYaml);
+  for (const platformAdapter of [{ mcpUrl: "http://127.0.0.1:4546/mcp" }, {}]) {
+    const changed = await init({
+      ...request,
+      approvedDraft: {
+        ...draft,
+        configYaml: stringify({ ...config, platformAdapter }),
+      },
+    });
+    assert.notEqual(changed.code, 0, changed.output);
+    assert.match(changed.output, /verified.*endpoint/i);
+    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
+  }
+  const approved = await init({ ...request, approvedDraft: draft });
+  assert.equal(approved.code, 0, approved.output);
+  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
 });
 
 test("Core init creates the published templates without credentials", async () => {

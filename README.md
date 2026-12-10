@@ -13,6 +13,7 @@ Meet the [Core prerequisites](https://github.com/BuddyLabsCo/issue-runner-core/b
 ### Install the companion skill
 
 Install the [companion skill](skills/issue-runner-t3/) in your T3 provider's skill directory.
+Install the `issue-runner-handoff` Skill bundled with Runner's pinned Core dependency for every Worker provider. Setup checks that the installed Skills match their respective bundles.
 
 ### MCP URL
 
@@ -57,8 +58,8 @@ The server exposes `listRuns`, `getRunStatus`, `respondToPause`, and `endRun`. R
 
 In the T3 Project conversation:
 
-1. `$issue-runner-t3 setup` — check prerequisites.
-2. `$issue-runner-t3 init` — configure the Project and User Prompts.
+1. `$issue-runner-t3 setup` — inspect prerequisites, including Full Access, outside-client authorization, and global Core MCP registration. Approve any installation, repair or settings change before it happens.
+2. `$issue-runner-t3 init` — review the owning Project's proposed Core settings, five Worker profiles and User Prompts. Approve the draft before initialization creates files. Existing Projects are preserved.
 3. `$issue-runner-t3 run` — launch Runner.
 4. `$issue-runner-t3 upgrade` — update Runner and the Skill.
 5. `$issue-runner-t3 cleanup` — remove Project state, preserving `config.yaml` and `prompts/`.
