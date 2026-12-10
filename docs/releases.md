@@ -90,7 +90,12 @@ identity.
    npm publish ./issue-runner-agent-t3-0.1.3.tgz --access public --tag latest
    ```
 
-4. Install the verified package in an isolated global prefix and check the CLI and Core Enhancement discovery. The maintainer handles legacy registry retirement manually, after verifying the renamed package.
+4. Install the verified package in an isolated global prefix. Check:
+   - `issue-runner-t3 --version` reports both package and Core versions; `--help` lists the CLI commands.
+   - Connect an MCP client to `issue-runner-t3 mcp` from an isolated home and Launch Directory. With no live Run, `listRuns` returns an empty `runs` array.
+   - The installed package's root export provides `contractVersion` and `createPlatformAdapter` for Core 2.0.
+
+   The maintainer handles legacy registry retirement manually after verifying the renamed package.
 5. Rerun the original publication workflow. It compares the candidate with npm's
    published integrity and `latest`, then creates the tag and GitHub Release.
 

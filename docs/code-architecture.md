@@ -29,7 +29,7 @@ This map describes where code belongs. The [Core integration contract](https://g
 | --- | --- |
 | `src/cli.ts` | Handle T3 authorization commands. Delegate all other commands to Core's public `runCli`, including shared stdio MCP without a per-Run Adapter. |
 | `src/adapter.ts` | Implement Core's Platform Adapter contract. Own Session handles, Project and Thread identity, start/resume mapping, message delivery and archival. Initialize T3 authorization and native context only for a Run. |
-| `src/authorization.ts` | Connect to the MCP endpoint, make authenticated tool calls, validate authorization and handle timeouts, rejections and retries. |
+| `src/authorization.ts` | Connect to the MCP endpoint, make authenticated tool calls, validate authorization and handle cancellation, timeouts and rejections. |
 | `src/credentials.ts` | Normalize endpoint URLs, store credentials privately per endpoint, and enforce token expiry and granted scope. |
 | `src/oauth.ts` | Implement OAuth client registration, PKCE, browser authorization, loopback callback and token exchange. Pass the resulting credential to the credential store. |
 | `skills/issue-runner-t3/` | Guide the operator through prerequisites, Project configuration, prompt review and Run selection. Keep conversational workflows out of the Runner CLI. |

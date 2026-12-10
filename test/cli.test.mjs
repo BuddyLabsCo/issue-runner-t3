@@ -93,10 +93,8 @@ before(async () => {
   );
   bin =
     process.platform === "win32"
-      ? join(packageRoot, "dist", "cli.js")
+      ? join(prefix, "issue-runner-t3.cmd")
       : join(prefix, "bin", "issue-runner-t3");
-  if (process.platform === "win32")
-    await stat(join(prefix, "issue-runner-t3.cmd"));
 });
 async function cliFixture() {
   const home = await mkdtemp(join(root, "home-"));
@@ -109,7 +107,11 @@ after(async () => {
 
 function runInstalledCli(home, launch, args, options = {}) {
   return new Promise((resolve, reject) => {
-    const entry = options.entry ?? bin;
+    const entry =
+      options.entry ??
+      (process.platform === "win32"
+        ? join(packageRoot, "dist", "cli.js")
+        : bin);
     const viaNode = options.entry || process.platform === "win32";
     const stdout = options.log ? openSync(options.log, "w") : "pipe";
     const child = spawn(
@@ -204,10 +206,10 @@ test("installed CLI offers help and version without credentials", async () => {
 });
 
 function coreMcp(home, launch) {
-  const windows = process.platform === "win32";
+  // The SDK uses cross-spawn, which launches npm command shims on Windows.
   const transport = new StdioClientTransport({
-    command: windows ? process.execPath : bin,
-    args: windows ? [bin, "mcp"] : ["mcp"],
+    command: bin,
+    args: ["mcp"],
     cwd: launch,
     env: { HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: "" },
     stderr: "pipe",
@@ -446,6 +448,14 @@ test("Adapter rejects uncertain Worker receipts without replay", async () => {
       launches++;
       if (mode === "wrong-project")
         return { threadId: "task", projectId: "wrong", runId: null };
+      if (mode === "malformed-thread")
+        return {
+          threadId: "task\n\u001b[31m",
+          projectId: "wrong",
+          runId: null,
+        };
+      if (mode === "credential-thread")
+        return { threadId: server.token, projectId: "wrong", runId: null };
       if (mode === "lost-launch") return undefined;
       return { threadId: "task", projectId: "project", runId: null };
     }
@@ -464,6 +474,8 @@ test("Adapter rejects uncertain Worker receipts without replay", async () => {
     );
     for (const scenario of [
       "wrong-project",
+      "malformed-thread",
+      "credential-thread",
       "lost-launch",
       "wrong-thread",
       "lost-send",

@@ -77,7 +77,7 @@ async function call(
   args: Record<string, unknown>,
   signal?: AbortSignal,
 ) {
-  const result = await callMcp(endpoint, name, args, undefined, signal);
+  const result = await callMcp(endpoint, name, args, signal);
   if ("code" in result) {
     if (result.code === "thread_not_found")
       throw new ThreadNotFoundError("T3 thread not found.");
@@ -287,7 +287,6 @@ export async function createPlatformAdapter(
           workspaceStrategy: { type: "existing_worktree", worktreePath: cwd },
           clientRequestId: randomUUID(),
         },
-        undefined,
         options.signal,
       );
       if ("code" in result)
@@ -298,10 +297,15 @@ export async function createPlatformAdapter(
         result.threadId === launcherId ||
         result.projectId !== projectId ||
         result.runId !== null
-      )
+      ) {
+        const identity =
+          typeof result.threadId === "string" && result.threadId.trim()
+            ? ` (unverified threadId: ${JSON.stringify(result.threadId)})`
+            : "";
         throw new Error(
-          "T3 did not acknowledge an idle Worker Thread launch. Inspect T3 before retrying.",
+          `T3 did not acknowledge an idle Worker Thread launch${identity}. Inspect T3 before retrying.`,
         );
+      }
       return bind(result.threadId, options.signal);
     },
     async resumeSession(options) {
@@ -326,7 +330,6 @@ export async function createPlatformAdapter(
           mode: "queue",
           clientRequestId: message.messageId,
         },
-        undefined,
         signal,
       );
       if ("code" in receipt)

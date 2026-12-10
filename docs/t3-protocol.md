@@ -11,7 +11,7 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | `orchestrator_capabilities` | Current calling thread | Invoking thread and inherited provider/model/options |
 | `t3_project_read` | `projectId` | Project workspace root |
 | `t3_project_list` | `limit: 1` | Authorization check |
-| `t3_thread_read` | `threadId` | Thread identity, Project, Worktree and Run status |
+| `t3_thread_read` | `threadId` | Thread identity, Project, Worktree and Native Turn status |
 | `t3_thread_launch` | `projectId`, `title`, `modelSelection`, `workspaceStrategy`, `clientRequestId` | Create an idle task thread |
 | `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages |
 | `t3_queue` | `threadId`, `action: "list"`, `limit: 1` | Check for queued turns |
@@ -100,8 +100,8 @@ sequenceDiagram
     participant P as T3 Adapter
     participant T as Native T3
     P->>T: t3_thread_read (saved threadId)
-    T-->>P: Project, Worktree, Run status
-    Note over P: Require exact identity and inactive Run
+    T-->>P: Project, Worktree, Native Turn status
+    Note over P: Require exact identity and inactive Native Turn
     P->>T: t3_queue (list, limit 1)
     T-->>P: Empty queue
     P->>T: t3_thread_read (same threadId)
@@ -127,7 +127,7 @@ sequenceDiagram
         T-->>P: Archived state or not found
     else Present and unarchived
         T-->>P: Thread state
-        Note over P: Require inactive Run
+        Note over P: Require inactive Native Turn
         P->>T: t3_queue (list, limit 1)
         T-->>P: Empty queue
         P->>T: t3_thread_read (same threadId)
