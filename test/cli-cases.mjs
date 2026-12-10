@@ -410,6 +410,73 @@ test("installed Skill validates Core configuration and effective endpoint before
   assert.match(role, /T3CODE_THREAD_ID/);
   assert.match(role, /exact Terminal for five seconds/);
   assert.match(role, /end the Native Turn and wait for events/);
+  assert.match(role, /prior launch is live or its exit is unconfirmed/);
+  assert.match(role, /Record the launch time/);
+  assert.match(
+    role,
+    /first forwarded Core Notification for the current launch/,
+  );
+  assert.match(role, /Reject .*prior Run IDs/);
+  assert.match(role, /leave the Run ID unbound/);
+  assert.match(role, /Never guess it from `listRuns\(\)`/);
+  assert.match(role, /Worker intervention does not bind the Core Run/);
+  const launchRole = role.split("## Launch Runner\n")[1]?.split("\n## ")[0];
+  assert.ok(launchRole, "Missing launch instructions");
+  assert.match(
+    launchRole,
+    /prepared settings for the first launch, or the validated restart baseline/,
+  );
+  const restart = role.split("### Restart\n")[1]?.split("\n### ")[0];
+  assert.ok(restart, "Missing restart instructions");
+  assert.match(restart, /exact Runner process .*exited/);
+  assert.match(restart, /faulty Worker profile/);
+  assert.match(restart, /preserve the authorized Issue selection/i);
+  assert.match(restart, /unrelated settings and User Prompts/);
+  assert.match(restart, /prepare-delivery\.mjs/);
+  assert.match(restart, /installed Core loader/);
+  assert.match(restart, /Worker profiles.*capabilities/);
+  assert.match(restart, /effective endpoint/);
+  assert.match(
+    restart,
+    /validated.*restart baseline, replacing the original snapshot/,
+  );
+  assert.match(restart, /Do not launch a new Supervisor/);
+  assert.match(restart, /same Supervisor Thread/);
+  assert.match(restart, /observe the new Terminal for five seconds/);
+
+  const completion = role.split("### Run outcome\n")[1]?.split("\n### ")[0];
+  assert.ok(completion, "Missing completion instructions");
+  assert.match(completion, /human wake.*bound Run.*getRunStatus\(runId\)/);
+  assert.match(completion, /even without.*completion notification/);
+  assert.match(
+    completion,
+    /getRunStatus\(runId\)[\s\S]*?state is `completed`[\s\S]*?report the actual outcome and unfinished work[\s\S]*?before calling `endRun\(runId\)`/,
+  );
+  assert.match(
+    completion,
+    /status is unavailable, report the uncertainty rather than inferring success/,
+  );
+  assert.match(
+    completion,
+    /completion notification does not mean delivery succeeded/,
+  );
+  assert.match(
+    completion,
+    /endRun\(runId\)[\s\S]*?acknowledged request does not prove termination[\s\S]*?Check the exact launch Terminal for evidence that the Runner command ended[\s\S]*?Report unconfirmed exit[\s\S]*?Do not restart or relinquish responsibility until exit is confirmed/i,
+  );
+  assert.match(
+    completion,
+    /process exit or return to the shell after that command/,
+  );
+  assert.match(
+    completion,
+    /missing Run in Core or a closed or idle Native Turn alone is not process exit evidence/,
+  );
+
+  assert.match(role, /ask the human whether to abandon/);
+  assert.match(role, /authorized cancellation or abandonment/);
+  assert.match(role, /retained recovery evidence/);
+  assert.match(role, /human must wake you/);
   assert.ok(args.message.includes(configuration));
   const context = deliveryContext(args.message);
   assert.equal(context.checkout, await realpath(checkout));
@@ -1996,6 +2063,7 @@ async function installedWorkerDelivery({
   resume = false,
   observerLifecycle = false,
   intervention = false,
+  skip = false,
 } = {}) {
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
@@ -2357,7 +2425,7 @@ async function installedWorkerDelivery({
     checkout,
   );
   const { client, transport, tool } = coreMcp(home, launch);
-  let child, run, native;
+  let child, run, native, previousRunId;
   try {
     assert.equal(
       (await cli(["auth", "login", server.endpoint], { approve })).code,
@@ -2445,11 +2513,15 @@ async function installedWorkerDelivery({
         await realpath(stageWorktree),
       );
       const { runs } = (await tool("listRuns")).structuredContent;
+      previousRunId = runs[0].run.runId;
       assert.equal(
-        (await tool("endRun", { runId: runs[0].run.runId })).isError,
+        (await tool("endRun", { runId: previousRunId })).isError,
         undefined,
       );
       assert.equal((await run).code, 1);
+      const exited = await tool("getRunStatus", { runId: previousRunId });
+      assert.equal(exited.isError, true);
+      assert.equal(exited.structuredContent.code, "RUN_NOT_FOUND");
       assert.equal(archives, 0);
       assert.equal((await stat(stageWorktree)).isDirectory(), true);
       resumePhase = "resuming";
@@ -2754,6 +2826,60 @@ async function installedWorkerDelivery({
             : "handoff_correction",
         );
       }
+      let retainedPaths = [];
+      if (skip) {
+        // A human-authorized skip leaves a completed but incomplete Run.
+        const runId = wakes[0].runId;
+        assert.ok(pause.allowedActions.includes("skip"));
+        assert.notEqual(
+          (
+            await tool("respondToPause", {
+              runId,
+              pauseId: pause.pauseId,
+              action: "skip",
+            })
+          ).isError,
+          true,
+        );
+        const deadline = Date.now() + 30_000;
+        while (!wakes.some((wake) => wake.event === "run_completed")) {
+          assert.ok(Date.now() < deadline, readFileSync(log, "utf8"));
+          const early = await Promise.race([
+            run,
+            new Promise((resolve) => setTimeout(resolve, 100)),
+          ]);
+          assert.equal(early, undefined, early?.output);
+        }
+        assert.deepEqual(wakes.slice(1), [
+          {
+            type: "process",
+            runId,
+            event: "run_completed",
+            message: "Run completed",
+          },
+        ]);
+        const status = await tool("getRunStatus", { runId });
+        assert.notEqual(status.isError, true);
+        const final = status.structuredContent;
+        assert.equal(final.state, "completed");
+        assert.equal(final.outcome, "incomplete");
+        assert.equal(final.issues.length, 1);
+        const [unfinished] = final.issues;
+        assert.equal(unfinished.issue.issueNumber, 42);
+        assert.equal(unfinished.outcome, "incomplete");
+        assert.match(unfinished.detail, /skipped Issue #42/i);
+        const retained = final.retainedEvidence.find(
+          (entry) => entry.issueNumber === 42,
+        );
+        assert.ok(retained);
+        assert.deepEqual(
+          await Promise.all(retained.worktrees.map((path) => realpath(path))),
+          [await realpath(stageWorktree)],
+        );
+        assert.ok(retained.paths.length > 0);
+        retainedPaths = retained.paths;
+        assert.deepEqual(final.pauses, []);
+      }
       assert.equal(
         (await tool("endRun", { runId: paused.run.runId })).isError,
         undefined,
@@ -2769,10 +2895,21 @@ async function installedWorkerDelivery({
         [1, failure === "launch" ? 0 : 1, 0],
       );
       assert.equal((await stat(stageWorktree)).isDirectory(), true);
+      for (const path of retainedPaths) assert.ok((await stat(path)).isFile());
+      const exited = await tool("getRunStatus", { runId: paused.run.runId });
+      assert.equal(exited.isError, true);
+      assert.equal(exited.structuredContent.code, "RUN_NOT_FOUND");
       return;
     }
     assert.ok(completed, readFileSync(log, "utf8"));
+    const completionWake = wakes.find((wake) => wake.event === "run_completed");
+    const finalStatus = await tool("getRunStatus", {
+      runId: completionWake.runId,
+    });
+    assert.notEqual(finalStatus.isError, true);
+    assert.deepEqual(finalStatus.structuredContent, completed);
     assert.equal(completed.outcome, "succeeded");
+    if (resume) assert.notEqual(completionWake.runId, previousRunId);
     if (intervention) {
       assert.equal(responseAttempts, 1);
       assert.equal(continuationAttempts, 2);
@@ -2818,6 +2955,9 @@ async function installedWorkerDelivery({
       assert.equal(workerWakes().length, 1);
     }
     assert.equal(JSON.parse(await readFile(stateFile, "utf8")).closed, true);
+    const exited = await tool("getRunStatus", { runId: completionWake.runId });
+    assert.equal(exited.isError, true);
+    assert.equal(exited.structuredContent.code, "RUN_NOT_FOUND");
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
     await lifecycle?.afterExit();
   } finally {
@@ -2976,6 +3116,12 @@ test("installed Core corrects invalid Handoff evidence in the same Worker", () =
   installedWorkerDelivery({ recovery: "invalid" }));
 test("installed Core preserves its recovery limit", () =>
   installedWorkerDelivery({ failure: "recovery-limit", recovery: "missing" }));
+test("installed Core reports an incomplete Run after an authorized skip and exits on request", () =>
+  installedWorkerDelivery({
+    failure: "recovery-limit",
+    recovery: "missing",
+    skip: true,
+  }));
 test("installed Core preserves its correction limit", () =>
   installedWorkerDelivery({
     failure: "correction-limit",
