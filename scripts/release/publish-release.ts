@@ -219,17 +219,16 @@ function validateReadiness(
     problems.push(
       `${MANIFEST_FILE} must declare the ${EXECUTABLE_NAME} executable`,
     );
-  if (manifest.exports !== "./dist/enhancement.js")
-    problems.push(`${MANIFEST_FILE} must export the bundled T3 Enhancement`);
+  if (manifest.exports !== "./dist/adapter.js")
+    problems.push(
+      `${MANIFEST_FILE} must export the bundled T3 Platform Adapter`,
+    );
   for (const file of [
     "dist/cli.js",
-    "dist/enhancement.js",
+    "dist/adapter.js",
     "dist/authorization.js",
     "dist/credentials.js",
     "dist/oauth.js",
-    "dist/terminal.js",
-    "dist/pause-guidance.js",
-    "prompts/runner-pause-guidance.md",
     "skills/issue-runner-t3/SKILL.md",
     "skills/issue-runner-t3/scripts/launch-terminal.mjs",
   ]) {

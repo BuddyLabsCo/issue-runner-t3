@@ -32,7 +32,24 @@ If access is missing or invalid, sign in and approve the browser request:
 issue-runner-t3 auth login
 ```
 
-For a nondefault endpoint, append its URL to both commands and reuse it when initializing the Project.
+For a nondefault endpoint, append its URL to both commands and set `platformAdapter.mcpUrl` in the Project configuration.
+
+### Core control MCP
+
+The installed `issue-runner-t3 mcp` command serves Core 2.0's shared stdio MCP server. It does not require T3 authorization, an initialized Project, or a live Run.
+
+Configure an MCP client to start the server:
+
+```json
+{
+  "issue-runner": {
+    "command": "issue-runner-t3",
+    "args": ["mcp"]
+  }
+}
+```
+
+The server exposes `listRuns`, `getRunStatus`, `respondToPause`, and `endRun`. Run `issue-runner-t3 --help` for the CLI commands.
 
 ## Setup and launch
 
@@ -49,17 +66,11 @@ In the T3 Project conversation:
 T3 related settings in `~/.issue-runner-t3/runner/<project>/config.yaml`:
 
 ```yaml
-terminalPlugins:
-  mcpUrl: http://127.0.0.1:3773/mcp # optional, required if use non-default mcp url.
-  pauseGuidance: true # optional, default to true. Provide diagnostic advice in the T3 conversation when Runner pauses for operator input.
-  enhancements:
-    retryLimit: 3 # optional, default to 3. 0 disables missing-handoff recovery.
-    handoffRecoveryDelaySeconds: optional, default to 120. Seconds to wait before requesting recovery for a missing handoff.
-    logLevel: error # error or info
+platformAdapter:
+  mcpUrl: http://127.0.0.1:3773/mcp # Omit for the local default.
 
 agents:
   implement:
-    agent: t3
     start: 't3 start --provider <instance-id> --model <model>' # Optional: --option <id>=<value>
     resume: 't3 resume {sessionref}'
   # Same settings for review, ciRepair, conflictRepair and documentation.
