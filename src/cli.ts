@@ -5,6 +5,7 @@ import * as adapter from "./adapter.js";
 import { checkAuthorization } from "./authorization.js";
 import { defaultEndpoint, normalizeEndpoint } from "./credentials.js";
 import { login } from "./oauth.js";
+import { observeCommand } from "./observer.js";
 
 const commandName = "issue-runner-t3";
 const { version } = JSON.parse(
@@ -27,6 +28,10 @@ async function main() {
     console.log(`Authorized for ${endpoint}.`);
     return;
   }
+  if (args[0] === "observe") {
+    await observeCommand(args.slice(1));
+    return;
+  }
   // Core's registry uses Windows PowerShell, not PowerShell 7 modules.
   if (process.platform === "win32") delete process.env.PSModulePath;
   // Core routes mcp, init and help without initializing a per-Run Adapter.
@@ -35,6 +40,8 @@ async function main() {
     console.log(`\nT3 commands:
   auth login [mcp-url]       Approve access in your browser
   auth status [mcp-url]      Check saved authorization
+  observe --project <key> --thread <id> --run <id>
+                             Observe a Recovery Thread
 
 Options: --help, --version`);
   }

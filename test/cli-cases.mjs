@@ -10,7 +10,6 @@ import {
 } from "node:fs";
 import {
   chmod,
-  cp,
   mkdtemp,
   mkdir,
   readFile,
@@ -20,6 +19,7 @@ import {
   writeFile,
   rm,
   copyFile,
+  cp,
   rename,
   symlink,
 } from "node:fs/promises";
@@ -1797,16 +1797,212 @@ function recordSupervisorWake(args, wakes) {
   };
 }
 
+// The Terminal fixture owns independent subprocesses. Advance only the
+// Observer's polling delay, leaving MCP and actual Core Run timing intact.
+async function startObservedTerminal(cli, launch, id) {
+  const clock = join(launch, "clock-" + id);
+  await mkdir(clock);
+  let child, exited;
+  const finished = cli(
+    [
+      "observe",
+      "--project",
+      "demo",
+      "--thread",
+      "recovery-" + id,
+      "--run",
+      "initial-" + id,
+    ],
+    {
+      control: (process) => {
+        child = process;
+      },
+      timeout: 90_000,
+      env: {
+        T3CODE_THREAD_ID: "supervisor-" + id,
+        NODE_OPTIONS: `--import=${new URL("./fixtures/observer-clock.mjs", import.meta.url).href}`,
+        OBSERVER_CLOCK: clock,
+      },
+    },
+  ).then((result) => {
+    exited = result;
+    return result;
+  });
+  void finished.catch(() => {});
+  return {
+    get pid() {
+      return child.pid;
+    },
+    async poll(number) {
+      const file = join(clock, "sleep-" + number);
+      const end = Date.now() + 35_000;
+      while (!existsSync(file) && Date.now() < end) {
+        assert.equal(exited, undefined, exited?.output);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      assert.ok(
+        existsSync(file),
+        `Observer ${id} did not finish poll ${number}`,
+      );
+      assert.equal(await readFile(file, "utf8"), "5000");
+    },
+    advance: (number) => writeFile(join(clock, "advance-" + number), ""),
+    async stop() {
+      child.kill("SIGTERM");
+      const result = await finished;
+      assert.ok(
+        result.code === 0 ||
+          (process.platform === "win32" && result.code === null),
+        result.output,
+      );
+    },
+    async dispose() {
+      if (child && !exited) child.kill("SIGTERM");
+      await finished.catch(() => {});
+    },
+  };
+}
+
+function recoveryLifecycle(cli, launch, checkout) {
+  const recoveryWakes = [],
+    recoveryOperations = [];
+  const recoveryRuns = new Map(
+    ["a", "b"].map((id) => [
+      id,
+      [{ runId: "initial-" + id, ordinal: 1, status: "completed" }],
+    ]),
+  );
+  const observers = [];
+  return {
+    matches: (args) => /^(recovery|supervisor)-[ab]$/.test(args.threadId ?? ""),
+    respond(name, args) {
+      recoveryOperations.push({ name, threadId: args.threadId });
+      const id = args.threadId.at(-1);
+      if (name === "t3_thread_read") {
+        const runs = args.threadId.startsWith("recovery")
+          ? recoveryRuns.get(id)
+          : [];
+        return workerSnapshot(
+          checkout,
+          {
+            threadId: args.threadId,
+            latestRunId: runs[0]?.runId ?? null,
+            runCount: runs.length,
+            link: "t3code://thread/" + args.threadId,
+          },
+          runs,
+        );
+      }
+      if (name === "t3_queue") return { items: [], nextCursor: null };
+      if (name === "t3_thread_send" && args.threadId.startsWith("supervisor")) {
+        const receipt = recordSupervisorWake(args, recoveryWakes);
+        assert.equal(recoveryWakes.at(-1).threadId, "recovery-" + id);
+        return { ...receipt, threadId: args.threadId };
+      }
+      assert.fail(`Unexpected Recovery operation ${name}`);
+    },
+    async beforeExit() {
+      // The completed Core Run has finished all Git work; only the exit
+      // acknowledgement remains. Give the disposable checkout a GitHub identity.
+      execFileSync("git", [
+        "-C",
+        checkout,
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/fixture/repo.git",
+      ]);
+      observers.push(await startObservedTerminal(cli, launch, "a"));
+      observers.push(await startObservedTerminal(cli, launch, "b"));
+      const [a, b] = observers;
+      assert.notEqual(a.pid, b.pid);
+      await Promise.all([a.poll(1), b.poll(1)]);
+      assert.deepEqual(recoveryWakes.map((w) => w.runId).sort(), [
+        "initial-a",
+        "initial-b",
+      ]);
+    },
+    async afterExit() {
+      const [a, b] = observers;
+      // Advance both Observers only after the actual Runner subprocess exits.
+      for (const id of ["a", "b"])
+        recoveryRuns
+          .get(id)
+          .unshift({ runId: "repair-" + id, ordinal: 2, status: "failed" });
+      await Promise.all([a.advance(1), b.advance(1)]);
+      await Promise.all([a.poll(2), b.poll(2)]);
+      assert.deepEqual(recoveryWakes.map((w) => w.runId).sort(), [
+        "initial-a",
+        "initial-b",
+        "repair-a",
+        "repair-b",
+      ]);
+      await a.stop();
+      const aOperations = recoveryOperations.filter((op) =>
+        op.threadId.endsWith("-a"),
+      );
+      recoveryRuns
+        .get("a")
+        .unshift({ runId: "stopped-a", ordinal: 3, status: "completed" });
+      recoveryRuns
+        .get("b")
+        .unshift({ runId: "last-b", ordinal: 3, status: "completed" });
+      await b.advance(2);
+      await b.poll(3);
+      assert.deepEqual(
+        recoveryOperations.filter((op) => op.threadId.endsWith("-a")),
+        aOperations,
+      );
+      assert.equal(recoveryWakes.at(-1).runId, "last-b");
+      await b.stop();
+      const expectedPoll = [
+        "t3_thread_read",
+        "t3_queue",
+        "t3_thread_read",
+        "t3_thread_send",
+      ];
+      const calls = (id) =>
+        recoveryOperations
+          .filter((op) => op.threadId.endsWith("-" + id))
+          .map((op) => op.name);
+      assert.deepEqual(calls("a"), [
+        "t3_thread_read",
+        ...expectedPoll,
+        ...expectedPoll,
+      ]);
+      assert.deepEqual(calls("b"), [
+        "t3_thread_read",
+        ...expectedPoll,
+        ...expectedPoll,
+        ...expectedPoll,
+      ]);
+      assert.deepEqual(
+        recoveryWakes
+          .filter((w) => w.threadId === "recovery-b")
+          .map((w) => w.runId),
+        ["initial-b", "repair-b", "last-b"],
+      );
+    },
+    async dispose() {
+      await Promise.all(observers.map((observer) => observer.dispose()));
+    },
+  };
+}
+
 async function installedWorkerDelivery({
   failure,
   sendReceiptOverride,
   recovery,
   resume = false,
+  observerLifecycle = false,
   intervention = false,
 } = {}) {
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
   const wakes = [];
+  const lifecycle = observerLifecycle
+    ? recoveryLifecycle(cli, launch, checkout)
+    : undefined;
   const stateFile = join(launch, "fixture.json");
   const gh = join(launch, "gh.mjs");
   const log = join(launch, "run.log");
@@ -1832,6 +2028,8 @@ async function installedWorkerDelivery({
   const server = await adapterProject(
     launch,
     async (name, args) => {
+      if (lifecycle?.matches(args)) return lifecycle.respond(name, args);
+
       if (name === "t3_thread_read") {
         assert.ok(["launcher", "worker"].includes(args.threadId));
         if (intervention && args.threadId === "worker" && sends > 0) {
@@ -2601,6 +2799,8 @@ async function installedWorkerDelivery({
       ],
     );
     assert.equal(completed.issues[0].outcome, "no_change");
+    await lifecycle?.beforeExit();
+
     assert.equal(
       (await tool("endRun", { runId: completed.run.runId })).isError,
       undefined,
@@ -2619,7 +2819,9 @@ async function installedWorkerDelivery({
     }
     assert.equal(JSON.parse(await readFile(stateFile, "utf8")).closed, true);
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
+    await lifecycle?.afterExit();
   } finally {
+    await lifecycle?.dispose();
     child?.kill();
     await run?.catch(() => {});
     await client.close();
@@ -2628,8 +2830,126 @@ async function installedWorkerDelivery({
   }
 }
 
-test("installed Core MCP discovers a Run and exits it after verified Handoff", () =>
-  installedWorkerDelivery());
+test("installed Core MCP discovers a Run and exits it after verified Handoff; independent packed Observers continue", () =>
+  installedWorkerDelivery({ observerLifecycle: true }));
+test("installed Observer validates CLI identity and rejects a different configured Project on the same endpoint", async () => {
+  const { cli, launch } = await cliFixture();
+  const nativeCheckout = join(launch, "native");
+  const otherCheckout = join(launch, "other");
+  for (const directory of [nativeCheckout, otherCheckout]) {
+    await mkdir(directory);
+    execFileSync("git", ["init", "-b", "main", directory], { stdio: "pipe" });
+    execFileSync(
+      "git",
+      [
+        "-C",
+        directory,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/fixture/repo.git",
+      ],
+      { stdio: "pipe" },
+    );
+  }
+  const operations = [];
+  let wrongRecoveryProject = false;
+  const server = await adapterProject(
+    launch,
+    (name, args) => {
+      operations.push({ name, args });
+      assert.equal(name, "t3_thread_read");
+      return workerSnapshot(nativeCheckout, {
+        threadId: args.threadId,
+        archived: args.threadId === "recovery" && !wrongRecoveryProject,
+        projectId:
+          args.threadId === "recovery" && wrongRecoveryProject
+            ? "other-project"
+            : "project",
+      });
+    },
+    nativeCheckout,
+  );
+  try {
+    assert.equal(
+      (await cli(["auth", "login", server.endpoint], { approve })).code,
+      0,
+    );
+    const config = await initProject(cli, launch, "demo", server.endpoint);
+    const configPath = join(launch, "demo", "config.yaml");
+    const save = (checkout, repository) =>
+      writeFile(configPath, stringify({ ...config, checkout, repository }));
+    const args = [
+      "observe",
+      "--project",
+      "demo",
+      "--thread",
+      "recovery",
+      "--run",
+      "initial",
+    ];
+    const observe = (args, supervisorId = "supervisor-cli") =>
+      cli(args, { env: { T3CODE_THREAD_ID: supervisorId } });
+    for (const bad of [
+      args.slice(0, -2),
+      [...args, "--run", "other"],
+      ["observe", "--project", "../demo", ...args.slice(3)],
+    ]) {
+      const result = await observe(bad);
+      assert.notEqual(result.code, 0);
+      assert.match(result.output, /Usage:/);
+    }
+    for (const id of ["", "recovery"]) {
+      const result = await observe(args, id);
+      assert.notEqual(result.code, 0);
+      assert.match(result.output, /Supervisor's T3 integrated terminal/);
+    }
+    await save(otherCheckout, "fixture/repo");
+    const wrongCheckout = await observe(args);
+    assert.notEqual(wrongCheckout.code, 0);
+    assert.match(
+      wrongCheckout.output,
+      /Selected Project checkout does not match/,
+    );
+    await save(nativeCheckout, "other/repo");
+    const wrongRepository = await observe(args);
+    assert.notEqual(wrongRepository.code, 0);
+    assert.match(
+      wrongRepository.output,
+      /Selected Project repository does not match/,
+    );
+    assert.deepEqual(
+      operations.map((op) => op.args.threadId),
+      ["supervisor-cli", "supervisor-cli"],
+    );
+    await save(nativeCheckout, "FIXTURE/repo");
+    const result = await observe(args);
+    assert.equal(result.code, 0, result.output);
+    assert.match(result.output, /Recovery Thread recovery: T3 Thread archived/);
+    assert.deepEqual(
+      operations.map((op) => op.args.threadId),
+      ["supervisor-cli", "supervisor-cli", "supervisor-cli", "recovery"],
+    );
+    // Keep the selected configuration and containing Supervisor valid; only
+    // the unarchived Recovery Thread belongs to a different native Project.
+    wrongRecoveryProject = true;
+    const wrongRecovery = await observe(args);
+    assert.notEqual(wrongRecovery.code, 0);
+    assert.match(
+      wrongRecovery.output,
+      /Saved T3 thread belongs to another project/,
+    );
+    assert.deepEqual(
+      operations.slice(-2).map((op) => op.args.threadId),
+      ["supervisor-cli", "recovery"],
+    );
+    assert.equal(operations.length, 6);
+    assert.ok(operations.every((op) => op.name === "t3_thread_read"));
+  } finally {
+    await server.close(true);
+  }
+});
+
 test("installed Core observes Handoff across explicit Worker intervention and superseded blockers", () =>
   installedWorkerDelivery({ intervention: true }));
 test("installed Core pauses on mismatched Worker Worktree without repeating launch", () =>
@@ -3012,7 +3332,10 @@ test("init refuses existing child directories and preserves partial Project outp
   const { cli, launch } = await cliFixture();
   // This case removes a bundled template; keep the shared CLI fixture intact.
   const isolatedPackage = join(launch, "isolated-package");
-  await cp(packageRoot, isolatedPackage, { recursive: true });
+  await cp(packageRoot, isolatedPackage, {
+    recursive: true,
+    dereference: true,
+  });
   const init = (key) =>
     cli(["init", "--project", key], {
       entry: join(isolatedPackage, "dist", "cli.js"),
