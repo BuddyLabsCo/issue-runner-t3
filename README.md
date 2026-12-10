@@ -49,6 +49,8 @@ Configure an MCP client to start the server:
 }
 ```
 
+On Windows, use `node` as the command to bypass the npm `.cmd` shim for stdio. Pass the absolute path to `issue-runner-agent-t3/dist/cli.js` under `npm root -g` as the first argument, followed by `mcp`.
+
 The server exposes `listRuns`, `getRunStatus`, `respondToPause`, and `endRun`. Run `issue-runner-t3 --help` for the CLI commands.
 
 ## Setup and launch

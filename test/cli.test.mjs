@@ -93,8 +93,10 @@ before(async () => {
   );
   bin =
     process.platform === "win32"
-      ? join(prefix, "issue-runner-t3.cmd")
+      ? join(packageRoot, "dist", "cli.js")
       : join(prefix, "bin", "issue-runner-t3");
+  if (process.platform === "win32")
+    await stat(join(prefix, "issue-runner-t3.cmd"));
 });
 async function cliFixture() {
   const home = await mkdtemp(join(root, "home-"));
@@ -107,11 +109,7 @@ after(async () => {
 
 function runInstalledCli(home, launch, args, options = {}) {
   return new Promise((resolve, reject) => {
-    const entry =
-      options.entry ??
-      (process.platform === "win32"
-        ? join(packageRoot, "dist", "cli.js")
-        : bin);
+    const entry = options.entry ?? bin;
     const viaNode = options.entry || process.platform === "win32";
     const stdout = options.log ? openSync(options.log, "w") : "pipe";
     const child = spawn(
@@ -206,10 +204,11 @@ test("installed CLI offers help and version without credentials", async () => {
 });
 
 function coreMcp(home, launch) {
-  // The SDK uses cross-spawn, which launches npm command shims on Windows.
+  // Launch Node directly on Windows to avoid stdio timeouts through the cmd shim.
+  const windows = process.platform === "win32";
   const transport = new StdioClientTransport({
-    command: bin,
-    args: ["mcp"],
+    command: windows ? process.execPath : bin,
+    args: windows ? [bin, "mcp"] : ["mcp"],
     cwd: launch,
     env: { HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: "" },
     stderr: "pipe",
