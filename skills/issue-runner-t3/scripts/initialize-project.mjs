@@ -28,10 +28,14 @@ function defaultConfiguration(request, checkout, repository) {
     inheritedProviderInstanceId,
     "--model",
     inheritedModel,
-    ...(inheritedOptions ?? []).flatMap(({ id, value }) => [
-      "--option",
-      `${id}=${value}`,
-    ]),
+    ...(inheritedOptions ?? []).flatMap(({ id, value }) => {
+      if (typeof value !== "string" && typeof value !== "boolean")
+        throw new Error(`Missing or invalid inherited option type: ${id}.`);
+      return [
+        typeof value === "boolean" ? "--boolean-option" : "--option",
+        `${id}=${value}`,
+      ];
+    }),
   ].join(" ");
   const agents = Object.fromEntries(
     workerRoles.map((role) => [

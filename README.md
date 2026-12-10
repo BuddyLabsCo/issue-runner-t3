@@ -77,9 +77,11 @@ platformAdapter:
 
 agents:
   implement:
-    start: 't3 start --provider <instance-id> --model <model>' # Optional: --option <id>=<value>
+    start: 't3 start --provider <instance-id> --model <model>'
     resume: 't3 resume {sessionref}'
   # Same settings for review, ciRepair, conflictRepair and documentation.
 ```
+
+Use `--option <id>=<value>` for string choices and `--boolean-option <id>=true|false` for Boolean options, based on the selected model's advertised values. For example, `--option effort=high --boolean-option fastMode=false` preserves the string and Boolean types. Even `--option choice=true` is a string. Update existing Boolean settings from `--option` to `--boolean-option` before running.
 
 See the [code architecture](docs/code-architecture.md) for module ownership and the [T3 protocol](docs/t3-protocol.md) for native interfaces and interaction sequences.

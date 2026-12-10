@@ -41,6 +41,7 @@ export const readyPackage = {
       "export const contractVersion = 1; export async function createPlatformAdapter() {}\n",
     "dist/observer.js": "export {};\n",
     "dist/native-thread.js": "export {};\n",
+    "dist/model-selection.js": "export {};\n",
     "skills/issue-runner-t3/references/recovery-wake.md": "# Recovery wake\n",
     "dist/authorization.js": "export {};\n",
     "dist/credentials.js": "export {};\n",

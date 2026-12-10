@@ -10,7 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
+import { startSelection } from "../../../dist/model-selection.js";
 import { isMap, parseDocument } from "yaml";
 
 // Core's pinned package has no public validation export; use its installed
@@ -174,50 +174,34 @@ export function validateProfiles(config, capabilities, thread) {
       !/^t3\s+resume\s+\{sessionref\}$/.test(profile.resume.trim())
     )
       throw invalid();
-    const [tool, action, ...args] = profile.start.trim().split(/\s+/);
-    if (tool !== "t3" || action !== "start") throw invalid();
-    const { values, tokens } = parseArgs({
-      args,
-      options: {
-        provider: { type: "string" },
-        model: { type: "string" },
-        option: { type: "string", multiple: true },
-      },
-      tokens: true,
-    });
-    if (
-      tokens.filter((t) => t.kind === "option" && t.name === "provider")
-        .length !== 1 ||
-      tokens.filter((t) => t.kind === "option" && t.name === "model").length !==
-        1
-    )
+    let selection;
+    try {
+      selection = startSelection(profile.start);
+    } catch {
       throw invalid();
+    }
     const provider = capabilities.providers.find(
       (p) =>
-        p.providerInstanceId === values.provider && p.canRunChildTask === true,
+        p.providerInstanceId === selection.instanceId &&
+        p.canRunChildTask === true,
     );
-    const model = provider?.models?.find((m) => m.id === values.model);
+    const model = provider?.models?.find((m) => m.id === selection.model);
     if (
       !model ||
       !Array.isArray(provider.runtimeModes) ||
       !provider.runtimeModes.includes("full-access")
     )
       throw invalid();
-    const seen = new Set();
-    for (const option of values.option ?? []) {
-      const separator = option.indexOf("=");
-      const id = option.slice(0, separator);
-      const value = option.slice(separator + 1);
+    for (const { id, value } of selection.options ?? []) {
+      const descriptors = model.options?.filter((o) => o.id === id);
+      const advertised = descriptors?.[0]?.values;
       if (
-        separator <= 0 ||
-        !value ||
-        seen.has(id) ||
-        !model.options
-          ?.find((o) => o.id === id)
-          ?.values?.some((v) => String(v) === value)
+        descriptors?.length !== 1 ||
+        !Array.isArray(advertised) ||
+        !advertised.every((v) => typeof v === typeof value) ||
+        !advertised.includes(value)
       )
         throw invalid();
-      seen.add(id);
     }
   }
 }

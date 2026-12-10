@@ -9,6 +9,7 @@ This map describes where code belongs. The [Core integration contract](https://g
 |-- src/
 |   |-- cli.ts                 # Executable and Core integration
 |   |-- adapter.ts             # Native T3 Platform Adapter
+|   |-- model-selection.ts     # Worker profile command parsing
 |   |-- observer.ts            # Independent Recovery Thread observation
 |   |-- native-thread.ts       # Shared native Thread queries and validation
 |   |-- authorization.ts       # MCP transport and authorization checks
@@ -31,6 +32,7 @@ This map describes where code belongs. The [Core integration contract](https://g
 | --- | --- |
 | `src/cli.ts` | Handle T3 authorization and Observer commands. Delegate all other commands to Core's public `runCli`, including shared stdio MCP without a per-Run Adapter. |
 | `src/adapter.ts` | Implement Core's Platform Adapter contract. Own Session handles, Project and Thread identity, start/resume mapping, message delivery and archival. Initialize T3 authorization and native context only for a Run. |
+| `src/model-selection.ts` | Parse typed Worker start commands for the Adapter and Skill validation. |
 | `src/observer.ts` | Poll one Recovery Thread independently of Runner and notify its Supervisor. |
 | `src/native-thread.ts` | Share Thread identity, readiness, queue queries and receipt validation between the Adapter and Observer. |
 | `src/authorization.ts` | Connect to the MCP endpoint, make authenticated tool calls, validate authorization and handle cancellation, timeouts and rejections. |

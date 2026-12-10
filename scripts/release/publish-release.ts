@@ -228,6 +228,7 @@ function validateReadiness(
     "dist/adapter.js",
     "dist/observer.js",
     "dist/native-thread.js",
+    "dist/model-selection.js",
     "skills/issue-runner-t3/references/recovery-wake.md",
     "dist/authorization.js",
     "dist/credentials.js",
