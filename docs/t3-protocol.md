@@ -20,6 +20,7 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 
 - Create with `modelSelection: {instanceId, model, options: [{id, value}]}` and `workspaceStrategy: {type: "existing_worktree", worktreePath: cwd}`.
 - Resume/archive require `activeRunId: null`, an inactive status (`idle`, `completed`, `failed`, `cancelled`, `interrupted`, `rolled_back`) and an empty queue (`items: []`, `nextCursor: null`).
+- Archive also requires no pending native requests, known background tasks or Thread wait.
 
 ## Terminal RPC
 
@@ -79,14 +80,22 @@ sequenceDiagram
 sequenceDiagram
     participant P as T3 Adapter
     participant T as Native T3
-    P->>T: t3_thread_read (launcher threadId)
-    T-->>P: Project ID
     P->>T: t3_project_list (limit 1)
     T-->>P: Projects
+    P->>T: t3_thread_read (T3CODE_THREAD_ID)
+    T-->>P: Exact Thread and Project ID
+    P->>T: t3_project_read (projectId)
+    T-->>P: Project and workspace root
+    Note over P: Verify Core's canonical stage Worktree belongs to the Project
     P->>T: t3_thread_launch (existing_worktree, no message)
-    T-->>P: threadId, projectId, runId null
+    T-->>P: threadId, projectId, matching modelSelection, runId and status null
+    P->>T: t3_thread_read (launched threadId)
+    T-->>P: Exact idle top-level Thread, Worktree, title and model
+    Note over P: Return threadId to Core as nativeSessionReference
+    P->>T: t3_thread_read (owned threadId)
+    T-->>P: Verified identity and Worktree
     P->>T: t3_thread_send (threadId, mode queue)
-    T-->>P: threadId, messageId, runId
+    T-->>P: threadId, messageId, runId, native run status, started or queued
     Note over P,T: Delivery acknowledgement, not task completion
 ```
 
@@ -124,7 +133,7 @@ sequenceDiagram
         T-->>P: Archived state or not found
     else Present and unarchived
         T-->>P: Thread state
-        Note over P: Require inactive Native Turn
+        Note over P: Verify Worktree and require inactivity
         P->>T: t3_queue (list, limit 1)
         T-->>P: Empty queue
         P->>T: t3_thread_read (same threadId)
@@ -138,4 +147,6 @@ sequenceDiagram
 
 ### Handle uncertain create/send requests
 
-The Adapter requires valid native receipts and reports uncertain outcomes to Core. It does not replay a Worker launch or message submission after an uncertain outcome. The message's Core `messageId` is the T3 `clientRequestId`.
+The Adapter uses a unique `clientRequestId` for each launch attempt and includes it in failure diagnostics. For submission, it uses Core's `messageId` as the T3 request key and tracks the returned native message and run IDs separately. A missing or invalid receipt fails the operation without automatic replay.
+
+Core owns Assignment and Handoff verification, Pauses, recovery and stage Worktree cleanup. The Adapter retains unverified or busy Worker resources for Core and the Supervisor to reconcile. Disposing the Adapter does not archive Threads or delete Worktrees.

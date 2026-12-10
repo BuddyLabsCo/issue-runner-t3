@@ -516,12 +516,75 @@ const approve = async (url) => {
   assert.equal(response.status, 200);
 };
 
+test("run validates the containing Thread and Project before Core starts", async () => {
+  const { cli, home, launch } = await cliFixture();
+  const { checkout } = await gitFixture(home, launch);
+  const nested = join(checkout, "nested");
+  await mkdir(nested);
+  let mode;
+  const server = await substitute((name, args) => {
+    if (name === "t3_thread_read") {
+      assert.equal(args.threadId, "launcher");
+      return {
+        thread: {
+          threadId: mode === "thread" ? "other" : "launcher",
+          projectId: "project",
+        },
+      };
+    }
+    assert.equal(name, "t3_project_read");
+    assert.equal(args.projectId, "project");
+    return {
+      id: mode === "project" ? "wrong-project" : "project",
+      workspaceRoot: nested,
+    };
+  });
+  try {
+    await initProject(cli, launch, "demo", server.endpoint);
+    assert.equal(
+      (await cli(["auth", "login", server.endpoint], { approve })).code,
+      0,
+    );
+    for (const [scenario, expected] of [
+      ["thread", /invalid thread identity/],
+      ["project", /invalid containing Project/],
+      ["nested", /Project root is not the checkout root/],
+    ]) {
+      mode = scenario;
+      const result = await cli(["run", "--project", "demo", "--issue", "42"], {
+        env: { T3CODE_THREAD_ID: "launcher" },
+      });
+      assert.equal(result.code, 1, result.output);
+      assert.match(result.output, expected);
+      assert.deepEqual((await readdir(join(launch, "demo"))).sort(), [
+        "config.yaml",
+        "prompts",
+      ]);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+async function adapterProject(launch, taskTool, projectRoot = launch) {
+  if (projectRoot === launch)
+    execFileSync("git", ["init", "-b", "main", launch], { stdio: "pipe" });
+  return substitute((name, args) => {
+    if (name === "t3_project_read") {
+      assert.deepEqual(args, { projectId: "project" });
+      return { id: "project", workspaceRoot: projectRoot };
+    }
+    return taskTool(name, args);
+  });
+}
+
 test("adapter acknowledges delivery without a handoff and rejects malformed archival status", async () => {
   const { cli, launch } = await cliFixture();
   const history = [];
   let archiveRequests = 0;
+  let sent = false;
   const handoff = join(launch, "handoff.json");
-  const server = await substitute((name, args) => {
+  const server = await adapterProject(launch, (name, args) => {
     if (name === "t3_thread_read")
       return {
         thread: {
@@ -529,13 +592,26 @@ test("adapter acknowledges delivery without a handoff and rejects malformed arch
           projectId: "project",
           activeRunId: null,
           archived: false,
-          status: ["completed"],
+          parentThreadId: null,
+          title: "test",
+          providerInstanceId: "codex",
+          model: "test",
+          worktreePath: launch,
+          status: sent ? ["completed"] : "idle",
+          pendingRequestCount: 0,
         },
       };
     if (name === "t3_thread_launch")
-      return { threadId: "task", projectId: "project", runId: null };
+      return {
+        threadId: "task",
+        projectId: "project",
+        runId: null,
+        status: null,
+        modelSelection: { instanceId: "codex", model: "test" },
+      };
     if (name === "t3_thread_send") {
       history.push(args.message);
+      sent = true;
       assert.equal(args.threadId, "task");
       assert.equal(args.clientRequestId, "core-message");
       return {
@@ -573,33 +649,151 @@ test("adapter acknowledges delivery without a handoff and rejects malformed arch
 });
 
 test("Adapter rejects uncertain Worker receipts without replay", async () => {
-  const { cli } = await cliFixture();
+  const { cli, launch, home } = await cliFixture();
   let mode,
     launches = 0,
-    sends = 0;
-  const server = await substitute((name, args) => {
-    if (name === "t3_thread_read")
-      return { thread: { threadId: "launcher", projectId: "project" } };
+    workerReads = 0,
+    sends = 0,
+    launchKey;
+  const server = await adapterProject(launch, (name, args) => {
+    if (name === "t3_thread_read") {
+      if (args.threadId === "launcher")
+        return { thread: { threadId: "launcher", projectId: "project" } };
+      workerReads++;
+      return {
+        thread: {
+          threadId: mode === "wrong-read-id" ? "other" : "task",
+          projectId: "project",
+          worktreePath:
+            mode === "wrong-worktree" ||
+            (mode === "changed-worktree" && workerReads > 1)
+              ? home
+              : launch,
+          activeRunId: null,
+          status: "idle",
+          archived: false,
+          parentThreadId: mode === "child-thread" ? "launcher" : null,
+          title: "test",
+          providerInstanceId: "codex",
+          model: mode === "wrong-model" ? "other" : "test",
+        },
+      };
+    }
     if (name === "t3_thread_launch") {
       launches++;
-      if (mode === "wrong-project")
-        return { threadId: "task", projectId: "wrong", runId: null };
-      if (mode === "malformed-thread")
-        return {
-          threadId: "task\n\u001b[31m",
-          projectId: "wrong",
-          runId: null,
-        };
+      assert.match(args.clientRequestId, /^[0-9a-f-]{36}$/);
+      launchKey = args.clientRequestId;
+      assert.deepEqual(args.modelSelection, {
+        instanceId: "codex",
+        model: "test",
+        options: [
+          { id: "effort", value: "high" },
+          { id: "speed", value: "fast" },
+        ],
+      });
       if (mode === "credential-thread")
         return { threadId: server.token, projectId: "wrong", runId: null };
       if (mode === "lost-launch") return undefined;
-      return { threadId: "task", projectId: "project", runId: null };
+      const selection = {
+        instanceId: "codex",
+        model: "test",
+        options: [
+          { id: "speed", value: "fast" },
+          { id: "effort", value: "high" },
+        ],
+      };
+      const receipt = {
+        threadId: "task",
+        projectId: "project",
+        runId: null,
+        status: null,
+        modelSelection: selection,
+      };
+      const overrides = {
+        "wrong-project": { projectId: "wrong" },
+        "malformed-thread": { threadId: "task\n\u001b[31m" },
+        "launch-missing-model": { modelSelection: undefined },
+        "launch-missing-status": { status: undefined },
+        "launch-running-status": { status: "running" },
+        "launch-wrong-instance": {
+          modelSelection: { ...selection, instanceId: "other" },
+        },
+        "launch-wrong-model": {
+          modelSelection: { ...selection, model: "other" },
+        },
+        "launch-wrong-options": {
+          modelSelection: {
+            ...selection,
+            options: { effort: "low", speed: "fast" },
+          },
+        },
+        "launch-missing-options": {
+          modelSelection: { ...selection, options: undefined },
+        },
+        "launch-malformed-options": {
+          modelSelection: {
+            ...selection,
+            options: [...selection.options, { id: "effort", value: "high" }],
+          },
+        },
+        "valid-map": {
+          modelSelection: {
+            ...selection,
+            options: { effort: "high", speed: "fast" },
+          },
+        },
+      };
+      return { ...receipt, ...overrides[mode] };
     }
     if (name === "t3_thread_send") {
       sends++;
       assert.equal(args.clientRequestId, "core-message");
       if (mode === "lost-send") return undefined;
-      return { threadId: "other-thread", messageId: "message", runId: "run" };
+      if (
+        [
+          "missing-status",
+          "invalid-status",
+          "valid-array",
+          "valid-map",
+        ].includes(mode)
+      )
+        return {
+          threadId: "task",
+          messageId: "message",
+          runId: "run",
+          delivery: mode === "valid-array" ? "started" : "queued",
+          status:
+            mode === "missing-status"
+              ? undefined
+              : mode === "invalid-status"
+                ? "idle"
+                : mode === "valid-array"
+                  ? "running"
+                  : "queued",
+        };
+      if (mode === "malformed-send")
+        return {
+          threadId: "task",
+          messageId: " ",
+          runId: "run",
+          delivery: "queued",
+          status: "queued",
+        };
+      if (mode === "steered-send")
+        return {
+          threadId: "task",
+          messageId: "message",
+          runId: "run",
+          delivery: "steered",
+          status: "running",
+        };
+      return {
+        threadId: "other-thread",
+        messageId: "message",
+        runId: "run",
+        delivery: "queued",
+        status: "queued",
+      };
     }
     assert.fail(`Unexpected T3 tool ${name}`);
   });
@@ -613,20 +807,167 @@ test("Adapter rejects uncertain Worker receipts without replay", async () => {
       "malformed-thread",
       "credential-thread",
       "lost-launch",
+      "launch-missing-model",
+      "launch-missing-status",
+      "launch-running-status",
+      "launch-wrong-instance",
+      "launch-wrong-model",
+      "launch-wrong-options",
+      "launch-missing-options",
+      "launch-malformed-options",
+      "wrong-worktree",
+      "wrong-read-id",
+      "child-thread",
+      "wrong-model",
+      "foreign-cwd",
+      "changed-worktree",
       "wrong-thread",
       "lost-send",
+      "malformed-send",
+      "steered-send",
+      "missing-status",
+      "invalid-status",
+      "valid-array",
+      "valid-map",
     ]) {
       mode = scenario;
       launches = 0;
+      workerReads = 0;
       sends = 0;
       const result = await cli([server.endpoint, scenario], {
+        cwd: scenario === "foreign-cwd" ? home : launch,
+        entry: fileURLToPath(
+          new URL("./fixtures/receipt-check.mjs", import.meta.url),
+        ),
+      });
+      assert.equal(result.code, 0, result.output);
+      assert.equal(launches, scenario === "foreign-cwd" ? 0 : 1);
+      if (["wrong-project", "malformed-thread"].includes(scenario))
+        assert.equal(workerReads, 0);
+      if (scenario.startsWith("launch-")) {
+        assert.equal(workerReads, 0);
+        assert.ok(result.output.includes(launchKey), result.output);
+        assert.ok(result.output.includes('threadId: "task"'), result.output);
+        assert.ok(result.output.includes("Project project"), result.output);
+      }
+      assert.equal(
+        sends,
+        [
+          "wrong-thread",
+          "lost-send",
+          "malformed-send",
+          "steered-send",
+          "missing-status",
+          "invalid-status",
+          "valid-array",
+          "valid-map",
+        ].includes(mode)
+          ? 1
+          : 0,
+      );
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("Adapter accepts only the exact legacy ultracode normalization", async () => {
+  const { cli, launch } = await cliFixture();
+  const instanceId = "claude-instance";
+  const model = "claude-opus-4-7";
+  const command = `t3 start --provider ${instanceId} --model ${model} --option effort=ultracode`;
+  let options, launches, workerReads, sends, launchKey;
+  const server = await adapterProject(launch, (name, args) => {
+    if (name === "t3_thread_read") {
+      if (args.threadId === "launcher")
+        return { thread: { threadId: "launcher", projectId: "project" } };
+      assert.equal(args.threadId, "task");
+      workerReads++;
+      return {
+        thread: {
+          threadId: "task",
+          projectId: "project",
+          worktreePath: launch,
+          activeRunId: null,
+          status: "idle",
+          archived: false,
+          parentThreadId: null,
+          title: "test",
+          providerInstanceId: instanceId,
+          model,
+        },
+      };
+    }
+    if (name === "t3_thread_launch") {
+      launches++;
+      launchKey = args.clientRequestId;
+      assert.deepEqual(args.modelSelection, {
+        instanceId,
+        model,
+        options: [{ id: "effort", value: "ultracode" }],
+      });
+      return {
+        threadId: "task",
+        projectId: "project",
+        runId: null,
+        status: null,
+        modelSelection: { instanceId, model, options },
+      };
+    }
+    if (name === "t3_thread_send") {
+      sends++;
+      assert.equal(args.threadId, "task");
+      assert.equal(args.clientRequestId, "core-message");
+      return {
+        threadId: "task",
+        messageId: "message",
+        runId: "run",
+        delivery: "queued",
+        status: "queued",
+      };
+    }
+    assert.fail(`Unexpected T3 tool ${name}`);
+  });
+  try {
+    assert.equal(
+      (await cli(["auth", "login", server.endpoint], { approve })).code,
+      0,
+    );
+    for (const [scenario, returned] of [
+      [
+        "valid-legacy-array",
+        [
+          { id: "effort", value: "xhigh" },
+          { id: "ultracode", value: true },
+        ],
+      ],
+      ["valid-legacy-map", { effort: "xhigh", ultracode: true }],
+      ["valid-legacy-original", { effort: "ultracode" }],
+      ["launch-legacy-wrong-toggle", { effort: "xhigh", ultracode: false }],
+      ["launch-legacy-missing-toggle", { effort: "xhigh" }],
+      ["launch-legacy-wrong-effort", { effort: "high", ultracode: true }],
+      [
+        "launch-legacy-extra-option",
+        { effort: "xhigh", ultracode: true, unrelated: "changed" },
+      ],
+    ]) {
+      options = returned;
+      launches = workerReads = sends = 0;
+      const result = await cli([server.endpoint, scenario, command], {
         entry: fileURLToPath(
           new URL("./fixtures/receipt-check.mjs", import.meta.url),
         ),
       });
       assert.equal(result.code, 0, result.output);
       assert.equal(launches, 1);
-      assert.equal(sends, ["wrong-thread", "lost-send"].includes(mode) ? 1 : 0);
+      if (scenario.startsWith("valid-")) {
+        assert.equal(workerReads, 2);
+        assert.equal(sends, 1);
+      } else {
+        assert.equal(workerReads, 0);
+        assert.equal(sends, 0);
+        assert.ok(result.output.includes(launchKey), result.output);
+      }
     }
   } finally {
     await server.close();
@@ -634,16 +975,31 @@ test("Adapter rejects uncertain Worker receipts without replay", async () => {
 });
 
 test("closure retains ownership across busy work and archive failure, and recognizes confirmed disappearance", async () => {
-  const { cli } = await cliFixture();
+  const { cli, launch } = await cliFixture();
   const idle = {
     threadId: "task",
+    worktreePath: launch,
+    parentThreadId: null,
+    title: "test",
+    providerInstanceId: "codex",
+    model: "test",
     projectId: "project",
+    pendingRequestCount: 0,
     activeRunId: null,
     archived: false,
     status: "completed",
   };
   const observations = [
+    ["t3_thread_read", { thread: { ...idle, status: "idle" } }],
+    ["t3_thread_read", { thread: { ...idle, worktreePath: null } }],
     ["t3_thread_read", { thread: { ...idle, activeRunId: "running" } }],
+    ["t3_thread_read", { thread: { ...idle, pendingRequestCount: 1 } }],
+    [
+      "t3_thread_read",
+      {
+        thread: { ...idle, pendingBackgroundTasks: [{ taskId: "background" }] },
+      },
+    ],
     ["t3_thread_read", { thread: idle }],
     ["t3_queue", { items: [{ queuedRunId: "held" }], nextCursor: null }],
     ["t3_thread_read", { thread: idle }],
@@ -656,16 +1012,26 @@ test("closure retains ownership across busy work and archive failure, and recogn
       "t3_thread_organize",
       { code: "invalid_request", message: "Archive refused" },
     ],
+    ["t3_thread_read", { thread: idle }],
+    ["t3_queue", { items: [], nextCursor: null }],
+    ["t3_thread_read", { thread: idle }],
+    ["t3_thread_organize", { sequence: -1 }],
     [
       "t3_thread_read",
       { code: "thread_not_found", message: "Thread not found" },
     ],
   ];
-  const server = await substitute((name, args) => {
+  const server = await adapterProject(launch, (name, args) => {
     if (name === "t3_thread_read" && args.threadId === "launcher")
       return { thread: { threadId: "launcher", projectId: "project" } };
     if (name === "t3_thread_launch")
-      return { threadId: "task", projectId: "project", runId: null };
+      return {
+        threadId: "task",
+        projectId: "project",
+        runId: null,
+        status: null,
+        modelSelection: { instanceId: "codex", model: "test" },
+      };
     assert.equal(args.threadId, "task");
     const [expected, response] = observations.shift();
     assert.equal(name, expected);
@@ -681,7 +1047,17 @@ test("closure retains ownership across busy work and archive failure, and recogn
       0,
     );
     const result = await cli(
-      [server.endpoint, "busy", "busy", "busy", "Archive refused"],
+      [
+        server.endpoint,
+        "Worktree",
+        "busy",
+        "busy",
+        "busy",
+        "busy",
+        "busy",
+        "Archive refused",
+        "acknowledge",
+      ],
       {
         entry: fileURLToPath(
           new URL("./fixtures/close-check.mjs", import.meta.url),
@@ -689,6 +1065,37 @@ test("closure retains ownership across busy work and archive failure, and recogn
       },
     );
     assert.equal(result.code, 0, result.output);
+    assert.deepEqual(observations, []);
+    observations.push(
+      ["t3_thread_read", { thread: { ...idle, status: "idle" } }],
+      [
+        "t3_thread_read",
+        { thread: { ...idle, archived: true, worktreePath: null } },
+      ],
+    );
+    const alreadyArchived = await cli([server.endpoint], {
+      entry: fileURLToPath(
+        new URL("./fixtures/close-check.mjs", import.meta.url),
+      ),
+    });
+    assert.equal(alreadyArchived.code, 0, alreadyArchived.output);
+    assert.deepEqual(observations, []);
+    observations.push(
+      ["t3_thread_read", { thread: { ...idle, status: "idle" } }],
+      ["t3_thread_read", { thread: idle }],
+      ["t3_queue", { items: [], nextCursor: null }],
+      ["t3_thread_read", { thread: idle }],
+      [
+        "t3_thread_organize",
+        { code: "thread_not_found", message: "Thread not found" },
+      ],
+    );
+    const disappeared = await cli([server.endpoint], {
+      entry: fileURLToPath(
+        new URL("./fixtures/close-check.mjs", import.meta.url),
+      ),
+    });
+    assert.equal(disappeared.code, 0, disappeared.output);
     assert.deepEqual(observations, []);
   } finally {
     await server.close();
@@ -713,7 +1120,7 @@ test("exact resume validates the saved thread before unarchive, rename or input"
     afterQueueRead,
     queued = false,
     renameDenied = false;
-  const server = await substitute((name, args) => {
+  const server = await adapterProject(launch, (name, args) => {
     if (name === "t3_thread_read" && args.threadId === "launcher")
       return { thread: { threadId: "launcher", projectId: "project" } };
     calls.push(name);
@@ -765,7 +1172,13 @@ test("exact resume validates the saved thread before unarchive, rename or input"
       assert.equal(thread.archived, false);
       assert.equal(thread.model, "original-model");
       history.push(args.message);
-      return { threadId: args.threadId, messageId: "message", runId: "run" };
+      return {
+        threadId: args.threadId,
+        messageId: "message",
+        runId: "run",
+        delivery: "queued",
+        status: "queued",
+      };
     }
     assert.fail(`Unexpected T3 tool ${name}`);
   });
@@ -855,6 +1268,7 @@ test("exact resume validates the saved thread before unarchive, rename or input"
       "t3_thread_read",
       "t3_thread_organize",
       "t3_thread_update",
+      "t3_thread_read",
       "t3_thread_send",
     ]);
     assert.deepEqual(history, ["Implementation context", "Review fix"]);
@@ -864,6 +1278,7 @@ test("exact resume validates the saved thread before unarchive, rename or input"
     assert.deepEqual(calls, [
       "t3_thread_read",
       "t3_queue",
+      "t3_thread_read",
       "t3_thread_read",
       "t3_thread_send",
     ]);
@@ -908,7 +1323,7 @@ async function assertWorktreeStrategy(strategy, worktree) {
   );
 }
 
-test("installed Core MCP discovers a Run and exits it after verified Handoff", async () => {
+async function installedWorkerDelivery(failure, sendReceiptOverride) {
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
   const stateFile = join(launch, "fixture.json");
@@ -916,71 +1331,101 @@ test("installed Core MCP discovers a Run and exits it after verified Handoff", a
   const log = join(launch, "run.log");
   await writeFile(stateFile, "{}");
   await copyFile(new URL("./fixtures/core-command.mjs", import.meta.url), gh);
-  let launched = false,
-    sent = false,
-    archived = false;
-  const server = await substitute(async (name, args) => {
-    if (name === "t3_thread_read") {
-      assert.ok(["launcher", "worker"].includes(args.threadId));
-      return {
-        thread: {
-          threadId: args.threadId,
+  let launches = 0,
+    sends = 0,
+    archives = 0,
+    launchKey,
+    messageKey,
+    stageWorktree;
+  const server = await adapterProject(
+    launch,
+    async (name, args) => {
+      if (name === "t3_thread_read") {
+        assert.ok(["launcher", "worker"].includes(args.threadId));
+        return {
+          thread: {
+            threadId: args.threadId,
+            projectId: "project",
+            activeRunId: null,
+            status: sends ? "completed" : "idle",
+            pendingRequestCount: 0,
+            archived: archives > 0,
+            title: "issue-42 implement",
+            parentThreadId: null,
+            providerInstanceId: "codex",
+            model: "fixture",
+            worktreePath:
+              args.threadId === "worker"
+                ? failure === "launch"
+                  ? checkout
+                  : worktree()
+                : null,
+          },
+        };
+      }
+      if (name === "t3_thread_launch") {
+        assert.equal(++launches, 1);
+        assert.equal(args.projectId, "project");
+        assert.equal(args.title, "issue-42 implement");
+        assert.deepEqual(args.modelSelection, {
+          instanceId: "codex",
+          model: "fixture",
+        });
+        await assertWorktreeStrategy(args.workspaceStrategy, worktree());
+        assert.ok(!("message" in args));
+        assert.match(args.clientRequestId, /^[0-9a-f-]{36}$/);
+        launchKey = args.clientRequestId;
+        stageWorktree = args.workspaceStrategy.worktreePath;
+        return {
+          threadId: "worker",
           projectId: "project",
-          activeRunId: null,
-          status: "completed",
-          archived,
-        },
-      };
-    }
-    if (name === "t3_thread_launch") {
-      assert.equal(launched, false);
-      assert.equal(args.projectId, "project");
-      assert.equal(args.title, "issue-42 implement");
-      assert.deepEqual(args.modelSelection, {
-        instanceId: "codex",
-        model: "fixture",
-      });
-      await assertWorktreeStrategy(args.workspaceStrategy, worktree());
-      assert.ok(!("message" in args));
-      launched = true;
-      return { threadId: "worker", projectId: "project", runId: null };
-    }
-    if (name === "t3_thread_send") {
-      assert.equal(sent, false);
-      assert.equal(args.threadId, "worker");
-      assert.equal(args.mode, "queue");
-      assert.match(args.clientRequestId, /^[0-9a-f-]{36}$/);
-      assert.match(args.message, /Issue Runner fixture/);
-      const handoff = JSON.parse(args.message.match(/Handoff path: (.+)/)[1]);
-      assert.ok(isAbsolute(handoff));
-      await writeFile(
-        `${handoff}.tmp`,
-        JSON.stringify({
-          outcome: "no_change",
-          summary: "Fixture already satisfied.",
-          commits: [],
-          findings_file: null,
-          pr_title: "Fixture",
-          pr_body: "Closes #42",
-        }),
-      );
-      await rename(`${handoff}.tmp`, handoff);
-      sent = true;
-      return {
-        threadId: "worker",
-        messageId: "native-message",
-        runId: "native-run",
-      };
-    }
-    if (name === "t3_queue") return { items: [], nextCursor: null };
-    if (name === "t3_thread_organize") {
-      assert.deepEqual(args, { threadId: "worker", action: "archive" });
-      assert.equal(sent, true);
-      archived = true;
-      return { sequence: 1 };
-    }
-    assert.fail(`Unexpected T3 tool ${name}`);
-  });
+          runId: null,
+          status: null,
+          modelSelection: { instanceId: "codex", model: "fixture" },
+        };
+      }
+      if (name === "t3_thread_send") {
+        assert.equal(++sends, 1);
+        assert.equal(args.threadId, "worker");
+        assert.equal(args.mode, "queue");
+        assert.match(args.clientRequestId, /^[0-9a-f-]{36}$/);
+        assert.match(args.message, /Issue Runner fixture/);
+        messageKey = args.clientRequestId;
+        const receipt = {
+          threadId: "worker",
+          messageId: "native-message",
+          runId: "native-run",
+          delivery: "started",
+          status: "running",
+        };
+        if (failure === "send") return { ...receipt, ...sendReceiptOverride };
+        const handoff = JSON.parse(args.message.match(/Handoff path: (.+)/)[1]);
+        assert.ok(isAbsolute(handoff));
+        await writeFile(
+          `${handoff}.tmp`,
+          JSON.stringify({
+            outcome: "no_change",
+            summary: "Fixture already satisfied.",
+            commits: [],
+            findings_file: null,
+            pr_title: "Fixture",
+            pr_body: "Closes #42",
+          }),
+        );
+        await rename(`${handoff}.tmp`, handoff);
+        return receipt;
+      }
+      if (name === "t3_queue") return { items: [], nextCursor: null };
+      if (name === "t3_thread_organize") {
+        assert.deepEqual(args, { threadId: "worker", action: "archive" });
+        assert.equal(sends, 1);
+        assert.equal(++archives, 1);
+        return { sequence: 1 };
+      }
+      assert.fail(`Unexpected T3 tool ${name}`);
+    },
+    checkout,
+  );
   const { client, transport, tool } = coreMcp(home, launch);
   let child, run;
   try {
@@ -1024,7 +1469,7 @@ test("installed Core MCP discovers a Run and exits it after verified Handoff", a
     });
     // Prevent an early exit from leaving a rejected subprocess promise unhandled.
     void run.catch(() => {});
-    let completed;
+    let completed, paused;
     const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
       const early = await Promise.race([
@@ -1046,11 +1491,51 @@ test("installed Core MCP discovers a Run and exits it after verified Handoff", a
         completed = status.structuredContent;
         break;
       }
+      if (failure && status.structuredContent.pauses.length) {
+        paused = status.structuredContent;
+        break;
+      }
       assert.deepEqual(
         status.structuredContent.pauses,
         [],
         readFileSync(log, "utf8"),
       );
+    }
+    if (failure) {
+      assert.ok(paused, readFileSync(log, "utf8"));
+      assert.equal(paused.pauses.length, 1);
+      const pause = paused.pauses[0];
+      assert.equal(pause.state, "active");
+      assert.equal(pause.scope.kind, "issue");
+      assert.equal(pause.scope.issue.issueNumber, 42);
+      assert.equal(launches, 1);
+      assert.equal(sends, failure === "send" ? 1 : 0);
+      assert.equal(archives, 0);
+      if (failure === "launch") {
+        assert.match(pause.reason.message, /Worktree/);
+        assert.ok(pause.reason.message.includes(launchKey));
+        assert.ok(pause.reason.message.includes('threadId: "worker"'));
+      } else {
+        assert.match(pause.reason.message, /acknowledge/);
+        assert.ok(pause.reason.message.includes(messageKey));
+        assert.equal(pause.scope.issue.nativeSessionReference, "worker");
+      }
+      assert.equal(
+        (await tool("endRun", { runId: paused.run.runId })).isError,
+        undefined,
+      );
+      const result = await run;
+      assert.equal(result.code, 1, result.output);
+      assert.equal(
+        JSON.parse(await readFile(stateFile, "utf8")).closed,
+        undefined,
+      );
+      assert.deepEqual(
+        [launches, sends, archives],
+        [1, failure === "send" ? 1 : 0, 0],
+      );
+      assert.equal((await stat(stageWorktree)).isDirectory(), true);
+      return;
     }
     assert.ok(completed, readFileSync(log, "utf8"));
     assert.equal(completed.outcome, "succeeded");
@@ -1061,7 +1546,7 @@ test("installed Core MCP discovers a Run and exits it after verified Handoff", a
     );
     const result = await run;
     assert.equal(result.code, 0, result.output);
-    assert.ok(launched && sent && archived);
+    assert.deepEqual([launches, sends, archives], [1, 1, 1]);
     assert.equal(JSON.parse(await readFile(stateFile, "utf8")).closed, true);
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
   } finally {
@@ -1070,7 +1555,18 @@ test("installed Core MCP discovers a Run and exits it after verified Handoff", a
     await client.close();
     await server.close();
   }
-});
+}
+
+test("installed Core MCP discovers a Run and exits it after verified Handoff", () =>
+  installedWorkerDelivery());
+test("installed Core pauses on mismatched Worker Worktree without repeating launch", () =>
+  installedWorkerDelivery("launch"));
+test("installed Core pauses on malformed delivery receipt and retains its Worker", () =>
+  installedWorkerDelivery("send", { messageId: undefined }));
+test("installed Core pauses on a missing native run status without resending", () =>
+  installedWorkerDelivery("send", { status: undefined }));
+test("installed Core pauses on an invalid native run status without resending", () =>
+  installedWorkerDelivery("send", { status: "idle" }));
 
 test("custom-only browser login and status preserve private endpoint credentials", async () => {
   const { cli, home } = await cliFixture();
