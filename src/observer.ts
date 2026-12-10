@@ -1,15 +1,19 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { parseArgs } from "node:util";
+import { isAbsolute, join } from "node:path";
+import { parseArgs, promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { parse } from "yaml";
-import { callMcp, sendNotification } from "./authorization.js";
 import { normalizeEndpoint, requireCredential } from "./credentials.js";
 import {
   call,
   isEmptyQueue,
-  isQueuedReceipt,
+  queryNativeTurn,
+  sendSupervisorWake,
+  readProjectRoot,
+  sameWorktree,
+  RunNotFoundError,
   isRunStatus,
   isTerminalRun,
   nativeId,
@@ -53,24 +57,14 @@ export async function observeCommand(args: string[]) {
     throw new Error(
       "Start the Observer from its Supervisor's T3 integrated terminal.",
     );
-  const config = parse(await readFile(join(project, "config.yaml"), "utf8"));
-  if (!config || typeof config !== "object" || Array.isArray(config))
-    throw new Error("Invalid Project configuration.");
-  if (
-    config.platformAdapter !== undefined &&
-    (!config.platformAdapter ||
-      typeof config.platformAdapter !== "object" ||
-      Array.isArray(config.platformAdapter))
-  )
-    throw new Error("Invalid Project platformAdapter configuration.");
-  const endpoint = normalizeEndpoint(config.platformAdapter?.mcpUrl);
+  const identity = await readObserverProject(project);
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   try {
     await observeRecovery({
-      endpoint,
+      ...identity,
       supervisorId,
       threadId: thread,
       initialRunId: run,
@@ -82,7 +76,43 @@ export async function observeCommand(args: string[]) {
   }
 }
 
+async function readObserverProject(key: string) {
+  const config = parse(await readFile(join(key, "config.yaml"), "utf8"));
+  if (!config || typeof config !== "object" || Array.isArray(config))
+    throw new Error("Invalid Project configuration.");
+  if (
+    config.platformAdapter !== undefined &&
+    (!config.platformAdapter ||
+      typeof config.platformAdapter !== "object" ||
+      Array.isArray(config.platformAdapter))
+  )
+    throw new Error("Invalid Project platformAdapter configuration.");
+  if (
+    typeof config.checkout !== "string" ||
+    !isAbsolute(config.checkout) ||
+    typeof config.repository !== "string" ||
+    !/^[\w.-]+\/[\w.-]+$/.test(config.repository)
+  )
+    throw new Error(
+      "Project configuration requires an absolute checkout and GitHub repository.",
+    );
+  const projectIdentity = {
+    checkout: config.checkout,
+    repository: config.repository,
+  };
+  return {
+    project: projectIdentity,
+    endpoint: normalizeEndpoint(config.platformAdapter?.mcpUrl),
+  };
+}
+
+interface ProjectIdentity {
+  checkout: string;
+  repository: string;
+}
+
 interface Observation {
+  project: ProjectIdentity;
   endpoint: string;
   supervisorId: string;
   threadId: string;
@@ -92,8 +122,60 @@ interface Observation {
 
 class InvalidObservation extends Error {}
 
+type Wake = { status: string } & (
+  | { kind: "settlement"; runId: string }
+  | { kind: "question"; requestId: string; runId?: string }
+);
+
+async function verifyProject(
+  endpoint: string,
+  projectId: string,
+  project: ProjectIdentity,
+  signal: AbortSignal,
+) {
+  const checkout = await readProjectRoot(endpoint, projectId, signal);
+  if (!(await sameWorktree(project.checkout, checkout)))
+    throw new InvalidObservation(
+      "Selected Project checkout does not match the containing native Project.",
+    );
+  let repository: string;
+  try {
+    const { stdout } = await promisify(execFile)(
+      "git",
+      ["remote", "get-url", "origin"],
+      { cwd: checkout, signal },
+    );
+    const url = new URL(
+      stdout.trim().replace(/^git@github\.com:/i, "ssh://git@github.com/"),
+    );
+    repository = url.pathname.replace(/^\//, "").replace(/\.git$/i, "");
+    if (
+      url.hostname.toLowerCase() !== "github.com" ||
+      !["https:", "ssh:"].includes(url.protocol) ||
+      !/^[\w.-]+\/[\w.-]+$/.test(repository)
+    )
+      throw new Error();
+  } catch {
+    signal.throwIfAborted();
+    throw new InvalidObservation(
+      "Containing Project origin must identify a GitHub repository.",
+    );
+  }
+  if (repository.toLowerCase() !== project.repository.toLowerCase())
+    throw new InvalidObservation(
+      "Selected Project repository does not match the containing native Project.",
+    );
+}
+
 export async function observeRecovery(
-  { endpoint, supervisorId, threadId, initialRunId, signal }: Observation,
+  {
+    endpoint,
+    project,
+    supervisorId,
+    threadId,
+    initialRunId,
+    signal,
+  }: Observation,
   sleep = (ms: number) => delay(ms, undefined, { signal }),
 ) {
   if (
@@ -116,41 +198,29 @@ export async function observeRecovery(
   let initialStatus: string | undefined;
   const notified = new Set<string>();
 
-  async function wake(
-    link: unknown,
-    status: string,
-    kind: "settlement" | "question",
-    runId?: string,
-    requestId?: string,
-  ) {
-    const key = JSON.stringify([threadId, kind, requestId ?? runId]);
+  async function wake(link: unknown, event: Wake) {
+    const key = JSON.stringify([
+      threadId,
+      event.kind,
+      event.kind === "question" ? event.requestId : event.runId,
+    ]);
     if (signal.aborted || notified.has(key)) return;
     notified.add(key);
     const clientRequestId = randomUUID();
     try {
-      const receipt = await sendNotification(
+      await sendSupervisorWake(
         endpoint,
-        {
-          threadId: supervisorId,
-          mode: "queue",
-          clientRequestId,
-          message: template.replace("{{notification}}", () =>
-            JSON.stringify({
-              threadId,
-              ...(typeof link === "string" ? { link } : {}),
-              kind,
-              status,
-              runId,
-              requestId,
-            }),
-          ),
-        },
+        supervisorId,
+        clientRequestId,
+        template.replace("{{notification}}", () =>
+          JSON.stringify({
+            threadId,
+            link: typeof link === "string" && link.trim() ? link : null,
+            ...event,
+          }),
+        ),
         signal,
       );
-      if ("code" in receipt)
-        throw new Error(`t3_thread_send: ${receipt.message}`);
-      if (!isQueuedReceipt(receipt, supervisorId))
-        throw new Error("T3 did not acknowledge queued Supervisor wake.");
     } catch (error) {
       if (signal.aborted) return;
       console.error(
@@ -184,6 +254,7 @@ export async function observeRecovery(
         throw new InvalidObservation(
           "Containing Supervisor must be an unarchived top-level Thread.",
         );
+      await verifyProject(endpoint, supervisor.projectId, project, signal);
       projectId = supervisor.projectId;
     }
     const first = await read();
@@ -199,28 +270,17 @@ export async function observeRecovery(
         if (isTerminalRun(initial.status)) initialStatus = initial.status;
       } else {
         // Exact lookup also handles an initial Turn outside the recent-run window.
-        const receipt = await callMcp(
+        const turn = await queryNativeTurn(
           endpoint,
-          "t3_thread_wait",
-          { threadId, runId: initialRunId, timeoutMs: 250 },
+          threadId,
+          initialRunId,
           signal,
         );
-        if (receipt.code === "run_not_found")
-          throw new InvalidObservation(
-            "Initial Native Turn not found in Recovery Thread.",
-          );
-        if ("code" in receipt)
-          throw new Error(`t3_thread_wait: ${receipt.message}`);
-        if (
-          receipt.threadId !== threadId ||
-          receipt.runId !== initialRunId ||
-          !isRunStatus(receipt.status)
-        )
+        if (!turn)
           throw new Error(
             "Initial Native Turn identity or status unconfirmed.",
           );
-        if (receipt.timedOut === false && isTerminalRun(receipt.status))
-          initialStatus = receipt.status as string;
+        if (turn.settled) initialStatus = turn.status;
       }
     }
     if (
@@ -250,13 +310,12 @@ export async function observeRecovery(
               nativeId(item.runId),
           );
         if (typeof first.thread.status === "string")
-          await wake(
-            first.thread.link,
-            first.thread.status,
-            "question",
-            item ? item.runId : undefined,
+          await wake(first.thread.link, {
+            kind: "question",
+            status: first.thread.status,
             requestId,
-          );
+            runId: item ? item.runId : undefined,
+          });
       }
       return;
     }
@@ -277,13 +336,16 @@ export async function observeRecovery(
     )
       return;
     if (confirmed.id !== initialRunId)
-      await wake(second.thread.link, initialStatus, "settlement", initialRunId);
-    await wake(
-      second.thread.link,
-      confirmed.status,
-      "settlement",
-      confirmed.id,
-    );
+      await wake(second.thread.link, {
+        kind: "settlement",
+        status: initialStatus,
+        runId: initialRunId,
+      });
+    await wake(second.thread.link, {
+      kind: "settlement",
+      status: confirmed.status,
+      runId: confirmed.id,
+    });
   }
 
   while (!signal.aborted) {
@@ -292,6 +354,10 @@ export async function observeRecovery(
       await poll();
     } catch (error) {
       if (signal.aborted) return;
+      if (error instanceof RunNotFoundError)
+        throw new InvalidObservation(
+          "Initial Native Turn not found in Recovery Thread.",
+        );
       if (
         error instanceof InvalidObservation ||
         error instanceof ThreadIdentityError

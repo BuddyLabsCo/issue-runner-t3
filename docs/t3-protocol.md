@@ -14,8 +14,9 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | `t3_thread_read` | `threadId`, `view`, `runLimit`, `beforePosition` | Thread identity, Project, Worktree, recent Native Turns and paged messages |
 | `t3_thread_wait` | `threadId`, exact `runId`, `timeoutMs` | Reconcile historical Native Turn settlement |
 | `t3_thread_launch` | `projectId`, `title`, `modelSelection`, `workspaceStrategy`, `clientRequestId` | Create an idle task thread |
-| `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages |
+| `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages and Supervisor wakes |
 | `t3_thread_interrupt` | `threadId`, exact prior `runId` | Request ordinary interruption during explicit resume |
+| `t3_pending_request` | `threadId`, `action: "list"` | List exact pending native user question IDs (`requestIds: string[]`) |
 | `t3_queue` | `threadId`, `action: "list"`, `limit: 1` | Check for queued turns |
 | `t3_thread_organize` | `threadId`, `action: "unarchive"` or `"archive"` | Reopen or archive threads |
 | `t3_thread_update` | `threadId`, `action: "rename"`, `title` | Rename threads |
@@ -170,3 +171,34 @@ For Worker launches, the Adapter uses a unique `clientRequestId` for each attemp
 Each Supervisor wake uses its own `clientRequestId`. For these wakes only, the Adapter retries a transient connection failure, timeout or temporary server outage once using the same `clientRequestId`, target and message. Replay requires the same saved access token and authorization scope. Permanent rejections and invalid returned receipts do not trigger replay. A receipt acknowledges submission, not execution. The Adapter logs final notification failures in Runner's Terminal without interrupting Core.
 
 Core owns Assignment and Handoff verification, Pauses, recovery and stage Worktree cleanup. The Adapter retains unverified or busy Worker resources for Core and the Supervisor to reconcile. Disposing the Adapter does not archive Threads or delete Worktrees.
+
+
+### Observe a Recovery Thread
+
+The Observer is a separate CLI process in the Supervisor's dedicated Terminal. It reads the containing Supervisor and native Project, verifies the configured checkout and repository, then binds the exact Recovery Thread and initial Native Turn.
+
+```mermaid
+sequenceDiagram
+    participant O as Observer
+    participant T as Native T3
+    participant S as Supervisor
+    O->>T: t3_thread_read (Recovery, activity)
+    opt Initial Turn missing from recentRuns
+        O->>T: t3_thread_wait (exact initial run, 250 ms)
+    end
+    alt Pending native question
+        O->>T: t3_pending_request (list)
+        T-->>O: Exact requestIds
+        O->>T: t3_thread_send (queue wake to Supervisor)
+        T-->>S: Native question wake
+    else Quiescent terminal Turn
+        O->>T: t3_queue (list)
+        O->>T: t3_thread_read (confirm)
+        O->>T: t3_thread_send (queue wake to Supervisor)
+        T-->>S: Turn settlement wake
+    end
+```
+
+Poll every five seconds; retry failed queries after ten seconds. A settlement requires a terminal Native Turn, empty queue, no pending requests or known background work, and a confirming Thread read. The pending-request list returns user question IDs, not approval requests. Associate a Native Turn only when the activity item explicitly identifies both the request and run.
+
+Wakes contain the Recovery Thread ID, native link (or `null` when unavailable), observed status, and exact run or request ID. A null link instructs the Supervisor to read the Thread by ID. Deduplicate per Observer by notification kind and run or request ID. The existing bounded notification retry uses the same request key; a receipt acknowledges submission only. Log confirmed disappearance or archival in the Observer Terminal without sending a wake or changing Thread history.

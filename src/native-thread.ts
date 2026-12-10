@@ -1,8 +1,13 @@
-import { callMcp } from "./authorization.js";
+import { execFile } from "node:child_process";
+import { realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative } from "node:path";
+import { promisify } from "node:util";
+import { callMcp, sendNotification } from "./authorization.js";
 
 export const observedRunLimit = 50;
 export class ThreadNotFoundError extends Error {}
 export class ThreadIdentityError extends Error {}
+export class RunNotFoundError extends Error {}
 
 export function nativeId(value: unknown): value is string {
   return (
@@ -65,6 +70,8 @@ export async function call(
   if ("code" in result) {
     if (result.code === "thread_not_found")
       throw new ThreadNotFoundError("T3 thread not found.");
+    if (result.code === "run_not_found")
+      throw new RunNotFoundError(`${name}: ${result.message}`);
     throw new Error(`${name}: ${result.message}`);
   }
   return result;
@@ -205,4 +212,85 @@ export async function assertEmptyQueue(
 ) {
   if (!(await isEmptyQueue(endpoint, threadId, signal)))
     throw new Error(message);
+}
+
+export async function sameWorktree(saved: string, cwd: string) {
+  if (!isAbsolute(saved)) return false;
+  try {
+    return relative(await realpath(saved), await realpath(cwd)) === "";
+  } catch {
+    return false;
+  }
+}
+
+export async function readProjectRoot(
+  endpoint: string,
+  projectId: string,
+  signal?: AbortSignal,
+) {
+  const project = await call(
+    endpoint,
+    "t3_project_read",
+    { projectId },
+    signal,
+  );
+  if (
+    project.id !== projectId ||
+    typeof project.workspaceRoot !== "string" ||
+    !isAbsolute(project.workspaceRoot)
+  )
+    throw new Error("T3 returned an invalid containing Project.");
+  const projectRoot = await realpath(project.workspaceRoot);
+  if (!(await stat(projectRoot)).isDirectory())
+    throw new Error("T3 Project workspace root is not a directory.");
+  const { stdout } = await promisify(execFile)(
+    "git",
+    ["rev-parse", "--show-toplevel"],
+    { cwd: projectRoot },
+  );
+  if (!(await sameWorktree(stdout.trim(), projectRoot)))
+    throw new Error("Project root is not the checkout root.");
+  return projectRoot;
+}
+
+export async function queryNativeTurn(
+  endpoint: string,
+  threadId: string,
+  runId: string,
+  signal?: AbortSignal,
+) {
+  const receipt = await call(
+    endpoint,
+    "t3_thread_wait",
+    { threadId, runId, timeoutMs: 250 },
+    signal,
+  );
+  if (
+    receipt.threadId !== threadId ||
+    receipt.runId !== runId ||
+    !isRunStatus(receipt.status) ||
+    typeof receipt.timedOut !== "boolean"
+  )
+    return;
+  return {
+    status: receipt.status as string,
+    settled: receipt.timedOut === false && isTerminalRun(receipt.status),
+  };
+}
+
+export async function sendSupervisorWake(
+  endpoint: string,
+  threadId: string,
+  clientRequestId: string,
+  message: string,
+  signal?: AbortSignal,
+) {
+  const receipt = await sendNotification(
+    endpoint,
+    { threadId, mode: "queue", clientRequestId, message },
+    signal,
+  );
+  if ("code" in receipt) throw new Error(`t3_thread_send: ${receipt.message}`);
+  if (!isQueuedReceipt(receipt, threadId))
+    throw new Error("T3 did not acknowledge queued Supervisor wake.");
 }

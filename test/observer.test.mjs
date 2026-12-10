@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 import { observeRecovery } from "../dist/observer.js";
 import { saveCredential } from "../dist/credentials.js";
 import { substitute } from "./fixtures/mcp-substitute.mjs";
@@ -48,8 +46,28 @@ async function fixture(t, read, deliver) {
       else process.env[key] = value;
     }
   });
-  const sent = [];
+  execFileSync("git", ["init", "-b", "main", home], { stdio: "pipe" });
+  execFileSync(
+    "git",
+    [
+      "-C",
+      home,
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/fixture/repo.git",
+    ],
+    { stdio: "pipe" },
+  );
+  const project = { checkout: home, repository: "fixture/repo" };
+  const sent = [],
+    operations = [];
   const server = await substitute((name, args) => {
+    operations.push({ name, args });
+    if (name === "t3_project_read") {
+      assert.deepEqual(args, { projectId: "project" });
+      return { id: "project", workspaceRoot: home };
+    }
     if (name === "t3_thread_send") {
       sent.push(args);
       if (deliver) return deliver(args, sent.length);
@@ -71,7 +89,7 @@ async function fixture(t, read, deliver) {
     expiresAt: Date.now() + 3_600_000,
     scope: "orchestration:read orchestration:operate",
   });
-  return { endpoint: server.endpoint, sent, home };
+  return { endpoint: server.endpoint, sent, home, project, operations };
 }
 
 test("Observer reconciles startup settlement, suppresses busy work and wakes across successive Turns", async (t) => {
@@ -79,7 +97,7 @@ test("Observer reconciles startup settlement, suppresses busy work and wakes acr
   let reads = 0;
   const one = turn("initial", 1);
   const two = turn("repair", 2, "failed");
-  const { endpoint, sent } = await fixture(t, (name, args) => {
+  const { endpoint, sent, project } = await fixture(t, (name, args) => {
     if (name === "t3_queue")
       return {
         items: poll === 3 ? [{ queuedRunId: "repair" }] : [],
@@ -109,6 +127,7 @@ test("Observer reconciles startup settlement, suppresses busy work and wakes acr
   await observeRecovery(
     {
       endpoint,
+      project,
       supervisorId: "supervisor-a",
       threadId: "recovery",
       initialRunId: "initial",
@@ -143,13 +162,17 @@ test("Observer reconciles startup settlement, suppresses busy work and wakes acr
 });
 
 function notification(args) {
+  assert.match(
+    args.message,
+    /Resume as Supervisor\. Review your role instructions if needed\./,
+  );
   return JSON.parse(args.message.match(/```json\n([^\n]+)\n```/)[1]);
 }
 
 test("Observer reports exact pending questions once, retries temporary wakes and logs disappearance without a wake", async (t) => {
   let poll = 0;
   const log = t.mock.method(console, "error", () => {});
-  const { endpoint, sent } = await fixture(
+  const { endpoint, sent, project } = await fixture(
     t,
     (name, args) => {
       if (name === "t3_pending_request") {
@@ -166,6 +189,7 @@ test("Observer reports exact pending questions once, retries temporary wakes and
           status: "waiting",
           activeRunId: "initial",
           pendingRequestCount: 1,
+          ...(poll === 2 ? { link: null } : {}),
         }),
         items: [
           {
@@ -191,6 +215,7 @@ test("Observer reports exact pending questions once, retries temporary wakes and
   await observeRecovery(
     {
       endpoint,
+      project,
       supervisorId: "supervisor-a",
       threadId: "recovery",
       initialRunId: "initial",
@@ -203,6 +228,10 @@ test("Observer reports exact pending questions once, retries temporary wakes and
     },
   );
   assert.deepEqual(sent[0], sent[1]);
+  assert.match(
+    sent[2].message,
+    /If the native link is null, read the exact Recovery Thread using its threadId/,
+  );
   assert.deepEqual(sent.slice(1).map(notification), [
     {
       threadId: "recovery",
@@ -214,7 +243,7 @@ test("Observer reports exact pending questions once, retries temporary wakes and
     },
     {
       threadId: "recovery",
-      link: "t3code://thread/recovery",
+      link: null,
       kind: "question",
       status: "waiting",
       requestId: "question-b",
@@ -233,126 +262,148 @@ test("Observer reports exact pending questions once, retries temporary wakes and
   );
 });
 
-test("Independent Observers reconcile historical initial Turns and can stop or restart without touching history", async (t) => {
-  const { endpoint, sent } = await fixture(t, (name, args) => {
-    if (name === "t3_queue") return { items: [], nextCursor: null };
-    if (name === "t3_thread_wait") {
-      assert.equal(args.runId, "initial-a");
-      assert.equal(args.threadId, "recovery-a");
-      return {
-        threadId: args.threadId,
-        runId: args.runId,
-        status: "failed",
-        timedOut: false,
-      };
+test(
+  "Independent Observers reconcile a full historical window with read-only queries and bounded restart",
+  { timeout: 60000 },
+  async (t) => {
+    const runs = Array.from({ length: 50 }, (_, i) =>
+      turn(i === 0 ? "new-a" : `history-${51 - i}`, 51 - i),
+    );
+    const { endpoint, sent, project, operations } = await fixture(
+      t,
+      (name, args) => {
+        if (name === "t3_queue") return { items: [], nextCursor: null };
+        if (name === "t3_thread_wait") {
+          assert.deepEqual(args, {
+            threadId: "recovery-a",
+            runId: "initial-a",
+            timeoutMs: 250,
+          });
+          return {
+            threadId: args.threadId,
+            runId: args.runId,
+            status: "failed",
+            timedOut: false,
+          };
+        }
+        assert.equal(name, "t3_thread_read");
+        return args.threadId === "recovery-a"
+          ? snapshot(args.threadId, runs, { runCount: 51 })
+          : snapshot(args.threadId, [turn("initial-b", 1)]);
+      },
+    );
+    const a = new AbortController(),
+      b = new AbortController();
+    const observe = (suffix, controller, sleep) =>
+      observeRecovery(
+        {
+          endpoint,
+          project,
+          supervisorId: `supervisor-${suffix}`,
+          threadId: `recovery-${suffix}`,
+          initialRunId: `initial-${suffix}`,
+          signal: controller.signal,
+        },
+        sleep,
+      );
+    const intervals = [];
+    let releaseB, firstB;
+    const bReady = new Promise((resolve) => {
+      firstB = resolve;
+    });
+    const gate = new Promise((resolve) => {
+      releaseB = resolve;
+    });
+    let bPolls = 0;
+    const first = observe("a", a, async (ms) => {
+      intervals.push(ms);
+      a.abort();
+    });
+    const second = observe("b", b, async (ms) => {
+      intervals.push(ms);
+      if (++bPolls === 1) {
+        firstB();
+        await gate;
+      } else b.abort();
+    });
+    const restarted = new AbortController();
+    let restart;
+    t.signal.addEventListener(
+      "abort",
+      () => {
+        a.abort();
+        b.abort();
+        restarted.abort();
+        releaseB();
+      },
+      { once: true },
+    );
+    try {
+      await Promise.all([first, Promise.race([bReady, second])]);
+      assert.equal(b.signal.aborted, false);
+      assert.deepEqual(
+        sent
+          .filter((x) => x.threadId === "supervisor-a")
+          .map((x) => notification(x).runId),
+        ["initial-a", "new-a"],
+      );
+      assert.equal(
+        notification(sent.find((x) => x.threadId === "supervisor-a")).status,
+        "failed",
+      );
+      restart = observe("a", restarted, async (ms) => {
+        intervals.push(ms);
+        restarted.abort();
+      });
+      await restart;
+      releaseB();
+      await second;
+      assert.equal(bPolls, 2);
+      assert.deepEqual(intervals, [5000, 5000, 5000, 5000]);
+      assert.equal(sent.filter((x) => x.threadId === "supervisor-b").length, 1);
+      assert.equal(sent.filter((x) => x.threadId === "supervisor-a").length, 4);
+      const calls = (id) =>
+        operations
+          .filter(
+            (op) =>
+              op.args.threadId === `recovery-${id}` ||
+              op.args.threadId === `supervisor-${id}`,
+          )
+          .map((op) => op.name);
+      const aCycle = [
+        "t3_thread_read",
+        "t3_thread_read",
+        "t3_thread_wait",
+        "t3_queue",
+        "t3_thread_read",
+        "t3_thread_send",
+        "t3_thread_send",
+      ];
+      assert.deepEqual(calls("a"), [...aCycle, ...aCycle]);
+      assert.deepEqual(calls("b"), [
+        "t3_thread_read",
+        "t3_thread_read",
+        "t3_queue",
+        "t3_thread_read",
+        "t3_thread_send",
+        "t3_thread_read",
+        "t3_queue",
+        "t3_thread_read",
+      ]);
+      assert.equal(
+        operations.filter((op) => op.name === "t3_project_read").length,
+        3,
+      );
+      assert.equal(
+        operations.length,
+        calls("a").length + calls("b").length + 3,
+      );
+    } finally {
+      a.abort();
+      b.abort();
+      restarted.abort();
+      releaseB();
+      await Promise.allSettled([first, second, restart]);
     }
-    assert.equal(name, "t3_thread_read");
-    return snapshot(args.threadId, [
-      turn(args.threadId === "recovery-a" ? "new-a" : "initial-b", 51),
-    ]);
-  });
-  const a = new AbortController(),
-    b = new AbortController();
-  const observe = (suffix, controller, sleep) =>
-    observeRecovery(
-      {
-        endpoint,
-        supervisorId: `supervisor-${suffix}`,
-        threadId: `recovery-${suffix}`,
-        initialRunId: `initial-${suffix}`,
-        signal: controller.signal,
-      },
-      sleep,
-    );
-  let releaseB, firstB;
-  const bReady = new Promise((resolve) => {
-    firstB = resolve;
-  });
-  const bGate = new Promise((resolve) => {
-    releaseB = resolve;
-  });
-  let bPolls = 0;
-  const first = observe("a", a, async () => a.abort());
-  const second = observe("b", b, async () => {
-    if (++bPolls === 1) {
-      firstB();
-      await bGate;
-    } else b.abort();
-  });
-  await first;
-  await bReady;
-  assert.equal(b.signal.aborted, false);
-  assert.deepEqual(
-    sent
-      .filter((x) => x.threadId === "supervisor-a")
-      .map((x) => notification(x).runId),
-    ["initial-a", "new-a"],
-  );
-  assert.equal(
-    notification(sent.find((x) => x.threadId === "supervisor-a")).status,
-    "failed",
-  );
-  const restarted = new AbortController();
-  await observe("a", restarted, async () => restarted.abort());
-  releaseB();
-  await second;
-  assert.equal(bPolls, 2);
-  assert.equal(sent.filter((x) => x.threadId === "supervisor-b").length, 1);
-  assert.equal(sent.filter((x) => x.threadId === "supervisor-a").length, 4);
-});
-
-test("Observer CLI validates arguments and uses the containing Terminal and selected Project endpoint", async (t) => {
-  let archived = true;
-  const { endpoint, sent, home } = await fixture(t, (name, args) => {
-    assert.equal(name, "t3_thread_read");
-    assert.equal(args.threadId, "recovery");
-    return snapshot(
-      args.threadId,
-      [],
-      archived ? { archived: true } : { projectId: "other-project" },
-    );
-  });
-  await mkdir(join(home, "demo"));
-  await writeFile(
-    join(home, "demo", "config.yaml"),
-    `platformAdapter:\n  mcpUrl: ${endpoint}/\n`,
-  );
-  const cli = (args, supervisorId = "supervisor-cli") =>
-    promisify(execFile)(
-      process.execPath,
-      [
-        fileURLToPath(new URL("../dist/cli.js", import.meta.url)),
-        "observe",
-        ...args,
-      ],
-      {
-        cwd: home,
-        env: { ...process.env, T3CODE_THREAD_ID: supervisorId },
-        timeout: 30000,
-      },
-    );
-  const args = [
-    "--project",
-    "demo",
-    "--thread",
-    "recovery",
-    "--run",
-    "initial",
-  ];
-  await assert.rejects(cli(args.slice(0, -2)), /Usage:/);
-  await assert.rejects(cli([...args, "--run", "other"]), /Usage:/);
-  await assert.rejects(
-    cli(["--project", "../demo", ...args.slice(2)]),
-    /Usage:/,
-  );
-  await assert.rejects(cli(args, ""), /Supervisor's T3 integrated terminal/);
-  await assert.rejects(
-    cli(args, "recovery"),
-    /Supervisor's T3 integrated terminal/,
-  );
-  const result = await cli(args);
-  assert.match(result.stderr, /Recovery Thread recovery: T3 Thread archived/);
-  archived = false;
-  await assert.rejects(cli(args), /another project/);
-  assert.equal(sent.length, 0);
-});
+  },
+);

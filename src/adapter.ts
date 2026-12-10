@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute } from "node:path";
 import { isDeepStrictEqual, parseArgs, promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -15,7 +15,7 @@ import {
   type ResumeSessionOptions,
   type SessionHandle,
 } from "issue-runner-core/adapter";
-import { checkAuthorization, sendNotification } from "./authorization.js";
+import { checkAuthorization } from "./authorization.js";
 import { normalizeEndpoint } from "./credentials.js";
 import {
   ThreadNotFoundError,
@@ -29,6 +29,10 @@ import {
   readThread,
   assertEmptyQueue,
   isQueuedReceipt,
+  sameWorktree,
+  readProjectRoot,
+  queryNativeTurn,
+  sendSupervisorWake,
   type ThreadSnapshot,
   validOrdinal,
   settledTurn,
@@ -124,15 +128,6 @@ function matchesModelOptions(
         (options as Record<string, unknown>)[id] === value,
     )
   );
-}
-
-async function sameWorktree(saved: string, cwd: string) {
-  if (!isAbsolute(saved)) return false;
-  try {
-    return relative(await realpath(saved), await realpath(cwd)) === "";
-  } catch {
-    return false;
-  }
 }
 
 async function verifyWorktree(thread: Record<string, unknown>, cwd: string) {
@@ -306,27 +301,6 @@ interface OwnedSession {
     string,
     { nativeMessageId: string; nativeRunId: string } | null
   >;
-}
-
-async function readProjectRoot(endpoint: string, projectId: string) {
-  const project = await call(endpoint, "t3_project_read", { projectId });
-  if (
-    project.id !== projectId ||
-    typeof project.workspaceRoot !== "string" ||
-    !isAbsolute(project.workspaceRoot)
-  )
-    throw new Error("T3 returned an invalid containing Project.");
-  const projectRoot = await realpath(project.workspaceRoot);
-  if (!(await stat(projectRoot)).isDirectory())
-    throw new Error("T3 Project workspace root is not a directory.");
-  const { stdout } = await promisify(execFile)(
-    "git",
-    ["rev-parse", "--show-toplevel"],
-    { cwd: projectRoot },
-  );
-  if (!(await sameWorktree(stdout.trim(), projectRoot)))
-    throw new Error("Project root is not the checkout root.");
-  return projectRoot;
 }
 
 async function validateWorktree(
@@ -538,23 +512,13 @@ async function reconcileHistoricalRun(
     if (ordinal !== undefined) continue;
     const bound = historicalOrdinalBound(snapshot, runId);
     if (bound === undefined) continue;
-    const receipt = await call(
+    const turn = await queryNativeTurn(
       endpoint,
-      "t3_thread_wait",
-      {
-        threadId: session.threadId,
-        runId,
-        timeoutMs: 250,
-      },
+      session.threadId,
+      runId,
       session.signal,
     );
-    if (
-      receipt.threadId === session.threadId &&
-      receipt.runId === runId &&
-      receipt.timedOut === false &&
-      isTerminalRun(receipt.status)
-    )
-      session.pendingRuns.set(runId, bound);
+    if (turn?.settled) session.pendingRuns.set(runId, bound);
     // At most one bounded historical query per poll.
     return;
   }
@@ -788,18 +752,14 @@ async function createCoreNotificationHandler(
     }
     const clientRequestId = randomUUID();
     try {
-      const receipt = await sendNotification(endpoint, {
-        threadId: launcherId,
-        mode: "queue",
+      await sendSupervisorWake(
+        endpoint,
+        launcherId,
         clientRequestId,
-        message: wakeTemplate.replace("{{notification}}", () =>
+        wakeTemplate.replace("{{notification}}", () =>
           JSON.stringify(notification, null, 2),
         ),
-      });
-      if ("code" in receipt)
-        throw new Error(`t3_thread_send: ${receipt.message}`);
-      if (!isQueuedReceipt(receipt, launcherId))
-        throw new Error("T3 did not acknowledge queued Supervisor wake.");
+      );
     } catch (error) {
       console.error(
         `Supervisor wake ${clientRequestId} to T3 Thread ${launcherId} for Core Run ${runId} failed: ${error instanceof Error ? error.message : String(error)}`,

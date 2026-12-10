@@ -39,6 +39,9 @@ export const readyPackage = {
     "dist/cli.js": 'console.log("issue-runner-t3 0.1.1 (core 0.1.1)");\n',
     "dist/adapter.js":
       "export const contractVersion = 1; export async function createPlatformAdapter() {}\n",
+    "dist/observer.js": "export {};\n",
+    "dist/native-thread.js": "export {};\n",
+    "skills/issue-runner-t3/references/recovery-wake.md": "# Recovery wake\n",
     "dist/authorization.js": "export {};\n",
     "dist/credentials.js": "export {};\n",
     "dist/oauth.js": "export {};\n",
