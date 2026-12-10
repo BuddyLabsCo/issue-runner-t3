@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { openSync, closeSync, readFileSync } from "node:fs";
+import {
+  openSync,
+  closeSync,
+  readFileSync,
+  existsSync,
+  writeFileSync,
+} from "node:fs";
 import {
   chmod,
   mkdtemp,
@@ -23,7 +29,7 @@ import { after, before, test } from "node:test";
 import { parse, stringify } from "yaml";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { substitute } from "./fixtures/mcp-substitute.mjs";
+import { substitute, unauthorized } from "./fixtures/mcp-substitute.mjs";
 import {
   configureDeliveryProject,
   deliveryCapabilities,
@@ -1113,13 +1119,16 @@ test("exact resume validates the saved thread before unarchive, rename or input"
     activeRunId: null,
     status: "completed",
     model: "original-model",
+    parentThreadId: null,
   };
   const history = ["Implementation context"];
   let thread,
     calls,
     afterQueueRead,
     queued = false,
-    renameDenied = false;
+    renameDenied = false,
+    interruptDenied = false,
+    interruptReceiptOverride;
   const server = await adapterProject(launch, (name, args) => {
     if (name === "t3_thread_read" && args.threadId === "launcher")
       return { thread: { threadId: "launcher", projectId: "project" } };
@@ -1150,6 +1159,18 @@ test("exact resume validates the saved thread before unarchive, rename or input"
             ]
           : [],
         nextCursor: null,
+      };
+    }
+    if (name === "t3_thread_interrupt") {
+      assert.equal(args.runId, thread.activeRunId);
+      assert.notEqual(args.stop, true);
+      if (interruptDenied)
+        return { code: "run_not_found", message: "Run not found" };
+      return {
+        threadId: args.threadId,
+        runId: args.runId,
+        status: "interrupt_requested",
+        ...interruptReceiptOverride,
       };
     }
     if (name === "t3_thread_organize") {
@@ -1197,10 +1218,10 @@ test("exact resume validates the saved thread before unarchive, rename or input"
       [null, "not found"],
       [{ threadId: "different" }, "identity"],
       [{ projectId: "different" }, "project"],
+      [{ parentThreadId: "parent" }, "top-level"],
       [{ worktreePath: null }, "worktree"],
       [{ worktreePath: "." }, "worktree"],
       [{ worktreePath: home }, "worktree"],
-      [{ activeRunId: "active" }, "finish or stop"],
       [{ status: "queued" }, "finish or stop"],
     ]) {
       thread = override && { ...original, ...override };
@@ -1213,15 +1234,55 @@ test("exact resume validates the saved thread before unarchive, rename or input"
     thread = { ...original };
     queued = true;
     calls = [];
-    const held = await resume("finish or stop");
+    const held = await resume();
     assert.equal(held.code, 0, held.output);
-    assert.deepEqual(calls, ["t3_thread_read", "t3_queue"]);
-    assert.deepEqual(history, ["Implementation context"]);
+    assert.equal(queued, true);
+    assert.ok(!calls.includes("t3_thread_interrupt"));
+    history.pop();
+    thread = {
+      ...original,
+      archived: false,
+      activeRunId: "active",
+      status: "running",
+    };
+    calls = [];
+    interruptDenied = true;
+    const denied = await resume("run not found");
+    assert.equal(denied.code, 0, denied.output);
+    assert.ok(calls.includes("t3_thread_interrupt"));
+    assert.ok(!calls.includes("t3_thread_send"));
+    interruptDenied = false;
+    for (const override of [
+      { runId: "wrong-run" },
+      { threadId: "wrong-thread" },
+      { status: "unknown" },
+    ]) {
+      interruptReceiptOverride = override;
+      calls = [];
+      const unknown = await resume("did not acknowledge interruption");
+      assert.equal(unknown.code, 0, unknown.output);
+      assert.ok(calls.includes("t3_thread_interrupt"));
+      assert.ok(!calls.includes("t3_thread_send"));
+    }
+    interruptReceiptOverride = undefined;
+    calls = [];
+    const active = await resume();
+    assert.equal(active.code, 0, active.output);
+    assert.equal(thread.activeRunId, "active");
+    assert.equal(queued, true);
+    assert.ok(
+      calls.indexOf("t3_thread_interrupt") < calls.indexOf("t3_thread_send"),
+    );
+    history.pop();
+    thread = { ...original, archived: false };
+    afterQueueRead = { activeRunId: "older-queued-run", status: "running" };
+    calls = [];
+    const racing = await resume();
+    assert.equal(racing.code, 0, racing.output);
+    assert.ok(!calls.includes("t3_thread_interrupt"));
+    assert.equal(thread.activeRunId, "older-queued-run");
+    history.pop();
     for (const [change, error] of [
-      [
-        { activeRunId: "older-queued-run", status: "running" },
-        "finish or stop",
-      ],
       [null, "not found"],
       [{ threadId: "different" }, "identity"],
       [{ projectId: "different" }, "project"],
@@ -1287,6 +1348,390 @@ test("exact resume validates the saved thread before unarchive, rename or input"
   }
 });
 
+// The child controls when a state changes; markers acknowledge actual native reads.
+function observationPhases(launch) {
+  const counts = new Map();
+  return {
+    current: () =>
+      existsSync(join(launch, "phase"))
+        ? readFileSync(join(launch, "phase"), "utf8")
+        : "resume",
+    mark(phase, view) {
+      const key = phase + "-" + view;
+      const count = (counts.get(key) ?? 0) + 1;
+      counts.set(key, count);
+      writeFileSync(join(launch, key + "-" + count), "");
+    },
+  };
+}
+
+function workerSnapshot(
+  launch,
+  overrides = {},
+  recentRuns = [],
+  items = [],
+  earlierPosition = null,
+) {
+  return {
+    thread: {
+      threadId: "worker",
+      projectId: "project",
+      worktreePath: launch,
+      archived: false,
+      title: "Worker",
+      parentThreadId: null,
+      activeRunId: null,
+      latestRunId: null,
+      status: "idle",
+      pendingRequestCount: 0,
+      blockedOnThreadWait: null,
+      pendingBackgroundTasks: null,
+      ...overrides,
+    },
+    recentRuns,
+    items,
+    earlierPosition,
+    hasMore: earlierPosition !== null,
+  };
+}
+
+for (const closure of ["missing", "archived"]) {
+  test(`Worker observation reconciles queued, blocked and changing Turns before ${closure} closure`, async () => {
+    const { cli, launch } = await cliFixture();
+    const phases = observationPhases(launch);
+    let sends = 0,
+      interrupts = 0,
+      raceAfterQueue = false,
+      unexpectedLookups = 0;
+    const calls = [];
+    function record(phase, call) {
+      calls.push({ phase, call });
+      phases.mark(phase, call);
+    }
+    const historyWindow = (last) =>
+      Array.from({ length: 50 }, (_, i) =>
+        run("followup-" + (last - i), last - i),
+      );
+    const run = (runId, ordinal, status = "failed") => ({
+      runId,
+      ordinal,
+      status,
+    });
+    const old = run("old", 1, "interrupted");
+    const server = await adapterProject(launch, (name, args) => {
+      if (name === "t3_thread_read" && args.threadId === "launcher")
+        return { thread: { threadId: "launcher", projectId: "project" } };
+      assert.equal(args.threadId, "worker");
+      const phase = phases.current();
+      if (name === "t3_thread_interrupt") {
+        assert.deepEqual(args, { threadId: "worker", runId: "old" });
+        interrupts++;
+        return {
+          threadId: "worker",
+          runId: "old",
+          status: "interrupt_requested",
+        };
+      }
+      if (name === "t3_thread_send") {
+        sends++;
+        assert.ok(sends <= 3);
+        return {
+          threadId: "worker",
+          messageId: "message-" + sends,
+          runId: "run-" + sends,
+          delivery: "queued",
+          status: "queued",
+        };
+      }
+      if (name === "t3_thread_wait") {
+        if (
+          !phase.startsWith("lookup-") ||
+          ["lookup-incomplete", "lookup-unordered"].includes(phase)
+        )
+          unexpectedLookups++;
+        record(phase, "lookup");
+        assert.deepEqual(args, {
+          threadId: "worker",
+          runId: "run-3",
+          timeoutMs: 250,
+        });
+        if (phase === "lookup-unavailable")
+          return { code: "run_not_found", message: "unknown" };
+        return {
+          threadId: phase === "lookup-wrong-thread" ? "other" : "worker",
+          runId: phase === "lookup-wrong-run" ? "restart" : "run-3",
+          status: phase === "lookup-nonterminal" ? "running" : "failed",
+          timedOut: phase === "lookup-timed-out",
+        };
+      }
+      if (name === "t3_queue") {
+        record(phase, "queue");
+        if (phase === "race") raceAfterQueue = true;
+        return {
+          items: phase === "queue" ? [{ queuedRunId: "unrelated" }] : [],
+          nextCursor: null,
+        };
+      }
+      assert.equal(name, "t3_thread_read");
+      if (args.view) {
+        record(
+          phase,
+          args.beforePosition === undefined
+            ? args.view
+            : "older-" + args.beforePosition,
+        );
+        if (phase === "race" && args.view === "activity")
+          raceAfterQueue = false;
+      }
+      if (phase === "resume")
+        return workerSnapshot(
+          launch,
+          { latestRunId: "old", activeRunId: "old", status: "running" },
+          [run("old", 1, "running")],
+        );
+      if (phase === "stale" || phase === "queued")
+        return workerSnapshot(
+          launch,
+          { latestRunId: "old", status: "interrupted" },
+          [old, ...(sends ? [run("run-1", 2, "queued")] : [])],
+        );
+      if (phase === "query-error")
+        return { code: "orchestration_error", message: "temporary" };
+      if (phase === "auth-error") return unauthorized;
+      if (phase === "transport-error") return undefined;
+      if (phase === "closure" && closure === "missing")
+        return { code: "thread_not_found", message: "missing" };
+      if (phase === "unknown")
+        return workerSnapshot(
+          launch,
+          { latestRunId: "unknown", status: "failed" },
+          [run("unknown", 3)],
+        );
+      if (phase === "second-active")
+        return workerSnapshot(
+          launch,
+          {
+            latestRunId: "followup-62",
+            activeRunId: "followup-62",
+            status: "running",
+          },
+          [
+            run("followup-62", 62, "running"),
+            ...(sends === 2 ? [run("run-2", 61)] : []),
+          ],
+        );
+      if (phase === "cached-rollover")
+        return workerSnapshot(
+          launch,
+          { latestRunId: "followup-120", status: "failed", runCount: 120 },
+          historyWindow(120),
+        );
+      if (phase === "third-queued")
+        return workerSnapshot(
+          launch,
+          { latestRunId: "followup-120", status: "failed" },
+          [
+            ...(sends === 3 ? [run("run-3", 121, "queued")] : []),
+            ...historyWindow(120).slice(0, 49),
+          ],
+        );
+      if (phase === "third-outage") return unauthorized;
+      if (phase.startsWith("lookup-") || phase === "closure")
+        return workerSnapshot(
+          launch,
+          {
+            latestRunId: "followup-180",
+            runCount: 180,
+            status: "failed",
+            archived: phase === "closure" && closure === "archived",
+          },
+          phase === "lookup-incomplete"
+            ? historyWindow(180).slice(0, 49)
+            : phase === "lookup-unordered"
+              ? historyWindow(180).reverse()
+              : historyWindow(180),
+        );
+      const rollover = ["page-outage", "older-marker", "rollover"].includes(
+        phase,
+      );
+      const last = phase === "rollover" ? 60 : 59;
+      const latest = rollover ? "followup-" + last : "run-1";
+      const recent = rollover ? historyWindow(last) : [old, run("run-1", 2)];
+      const item = (type, text, position) => ({
+        sourceThreadId: "worker",
+        visibility: "local",
+        runId: latest,
+        type,
+        text,
+        position,
+      });
+      const raced = phase === "race" && raceAfterQueue;
+      if (phase === "page-outage" && args.beforePosition !== undefined)
+        return unauthorized;
+      if (args.beforePosition !== undefined)
+        assert.ok([200, 100].includes(args.beforePosition));
+      const items =
+        args.view !== "messages"
+          ? []
+          : phase === "marker"
+            ? [item("assistant_message", "[action required] human input", 201)]
+            : rollover && args.beforePosition === 100
+              ? phase === "older-marker"
+                ? [
+                    item(
+                      "assistant_message",
+                      "[action required] older reply",
+                      99,
+                    ),
+                  ]
+                : [item("user_message", "Follow-up prompt", 99)]
+              : [];
+      return workerSnapshot(
+        launch,
+        {
+          latestRunId: latest,
+          runCount: rollover ? last : recent.length,
+          status: raced ? "running" : "failed",
+          activeRunId: raced ? latest : null,
+          archived: phase === "closure" && closure === "archived",
+          pendingRequestCount: phase === "pending" ? 1 : 0,
+          blockedOnThreadWait: phase === "wait" ? true : null,
+          pendingBackgroundTasks:
+            phase === "background" ? [{ taskId: "background" }] : null,
+        },
+        raced ? [run(latest, 2, "running")] : recent,
+        items,
+        rollover && args.view === "messages"
+          ? args.beforePosition === undefined
+            ? 200
+            : args.beforePosition === 200
+              ? 100
+              : null
+          : null,
+      );
+    });
+    try {
+      assert.equal(
+        (await cli(["auth", "login", server.endpoint], { approve })).code,
+        0,
+      );
+      const result = await cli([server.endpoint], {
+        entry: fileURLToPath(
+          new URL("./fixtures/worker-observation-check.mjs", import.meta.url),
+        ),
+        // The full observation sequence may overlap other Windows ACL checks.
+        timeout: 180_000,
+      });
+      assert.equal(result.code, 0, result.output);
+      assert.equal(sends, 3);
+      assert.equal(unexpectedLookups, 0);
+      const ordered = calls.map(({ call }) => call);
+      const lastPage = calls.findIndex(
+        ({ phase, call }) => phase === "rollover" && call === "older-100",
+      );
+      assert.ok(lastPage >= 4);
+      assert.deepEqual(ordered.slice(lastPage - 4, lastPage + 1), [
+        "activity",
+        "queue",
+        "messages",
+        "older-200",
+        "older-100",
+      ]);
+      const lookup = calls.findIndex(
+        ({ phase, call }) => phase === "lookup-restored" && call === "lookup",
+      );
+      assert.ok(lookup > 0);
+      assert.deepEqual(ordered.slice(lookup - 1, lookup + 3), [
+        "activity",
+        "lookup",
+        "queue",
+        "messages",
+      ]);
+      assert.equal(
+        calls.filter(
+          ({ phase, call }) => phase === "lookup-restored" && call === "lookup",
+        ).length,
+        1,
+      );
+      assert.equal(interrupts, 1);
+    } finally {
+      await server.close();
+    }
+  });
+}
+
+for (const mode of ["unsubscribe", "revoke", "dispose", "close"]) {
+  test(`Worker ${mode} races an outstanding observation without automatic archival`, async () => {
+    const { cli, launch } = await cliFixture();
+    const phases = observationPhases(launch);
+    let archives = 0,
+      automaticArchives = 0,
+      pollsAfterStop = 0,
+      sends = 0;
+    const stopped = () => existsSync(join(launch, "observation-stopped"));
+    const server = await adapterProject(launch, async (name, args) => {
+      if (name === "t3_thread_read" && args.threadId === "launcher")
+        return { thread: { threadId: "launcher", projectId: "project" } };
+      assert.equal(args.threadId, "worker");
+      if (name === "t3_thread_send") {
+        assert.equal(++sends, 1);
+        return {
+          threadId: "worker",
+          messageId: "message",
+          runId: "run",
+          delivery: "started",
+          status: "running",
+        };
+      }
+      if (name === "t3_thread_read") {
+        if (args.view && stopped()) pollsAfterStop++;
+        if (args.view === "messages" && !stopped()) {
+          phases.mark("stop", "in-flight");
+          const deadline = Date.now() + 15_000;
+          while (!stopped() && Date.now() < deadline)
+            await new Promise((r) => setTimeout(r, 20));
+          assert.ok(stopped());
+        }
+        return workerSnapshot(
+          launch,
+          {
+            archived: archives > 0,
+            latestRunId: sends ? "run" : null,
+            status: sends ? "completed" : "idle",
+          },
+          sends ? [{ runId: "run", ordinal: 1, status: "completed" }] : [],
+        );
+      }
+      if (name === "t3_queue") return { items: [], nextCursor: null };
+      if (name === "t3_thread_organize") {
+        assert.equal(args.action, "archive");
+        if (!existsSync(join(launch, "explicit-close"))) automaticArchives++;
+        archives++;
+        return { sequence: 1 };
+      }
+      assert.fail("Unexpected tool " + name);
+    });
+    try {
+      assert.equal(
+        (await cli(["auth", "login", server.endpoint], { approve })).code,
+        0,
+      );
+      const result = await cli([server.endpoint, mode], {
+        entry: fileURLToPath(
+          new URL("./fixtures/worker-observation-check.mjs", import.meta.url),
+        ),
+      });
+      assert.equal(result.code, 0, result.output);
+      assert.equal(pollsAfterStop, 0);
+      assert.equal(automaticArchives, 0);
+      assert.equal(sends, 1);
+      assert.equal(archives, mode === "dispose" ? 0 : 1);
+    } finally {
+      await server.close(true);
+    }
+  });
+}
+
 async function gitFixture(home, launch) {
   const origin = join(launch, "origin");
   const checkout = join(launch, "checkout");
@@ -1342,7 +1787,12 @@ function recordSupervisorWake(args, wakes) {
   };
 }
 
-async function installedWorkerDelivery(failure, sendReceiptOverride) {
+async function installedWorkerDelivery({
+  failure,
+  sendReceiptOverride,
+  recovery,
+  resume = false,
+} = {}) {
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
   const wakes = [];
@@ -1356,19 +1806,66 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
     archives = 0,
     launchKey,
     messageKey,
-    stageWorktree;
+    stageWorktree,
+    initialHandoff,
+    initialAssignment,
+    interrupts = 0,
+    queuedPolls = 0,
+    resumePhase = resume ? "first" : undefined;
+  const expectedSends = resume ? 3 : recovery ? 2 : 1;
+  const messageKeys = new Set();
   const server = await adapterProject(
     launch,
     async (name, args) => {
       if (name === "t3_thread_read") {
         assert.ok(["launcher", "worker"].includes(args.threadId));
+        if (resume && args.threadId === "worker" && sends > 0) {
+          if (resumePhase === "queued" && args.view === "activity")
+            queuedPolls++;
+          const stopping =
+            resumePhase === "first" || resumePhase === "resuming";
+          const queued = resumePhase === "queued";
+          const latestRunId =
+            stopping || queued ? "native-run-1" : "native-run-" + sends;
+          const status = stopping
+            ? "running"
+            : queued
+              ? "interrupted"
+              : "failed";
+          return workerSnapshot(
+            worktree(),
+            {
+              title: "issue-42 implement",
+              providerInstanceId: "codex",
+              model: "fixture",
+              activeRunId: stopping ? latestRunId : null,
+              latestRunId,
+              status,
+              archived: archives > 0,
+            },
+            Array.from({ length: sends }, (_, index) => ({
+              runId: "native-run-" + (index + 1),
+              ordinal: index + 1,
+              status: stopping
+                ? "running"
+                : queued && index === 1
+                  ? "queued"
+                  : index === 0
+                    ? "interrupted"
+                    : "failed",
+            })),
+          );
+        }
         return {
           thread: {
             threadId: args.threadId,
             projectId: "project",
             activeRunId: null,
+            latestRunId: sends ? "native-run-" + sends : null,
             status: sends ? "completed" : "idle",
             pendingRequestCount: 0,
+            pendingBackgroundTasks: [],
+            blockedOnThreadWait: false,
             archived: archives > 0,
             title: "issue-42 implement",
             parentThreadId: null,
@@ -1381,6 +1878,14 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
                   : worktree()
                 : null,
           },
+          recentRuns: Array.from({ length: sends }, (_, index) => ({
+            runId: "native-run-" + (index + 1),
+            ordinal: index + 1,
+            status: "completed",
+          })),
+          items: [],
+          earlierPosition: null,
+          hasMore: false,
         };
       }
       if (name === "t3_thread_launch") {
@@ -1404,25 +1909,80 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
           modelSelection: { instanceId: "codex", model: "fixture" },
         };
       }
+      if (name === "t3_thread_interrupt") {
+        assert.equal(resumePhase, "resuming");
+        assert.deepEqual(args, { threadId: "worker", runId: "native-run-1" });
+        assert.equal(++interrupts, 1);
+        return {
+          threadId: "worker",
+          runId: "native-run-1",
+          status: "interrupt_requested",
+        };
+      }
       if (name === "t3_thread_send") {
         if (args.threadId === "launcher")
           return recordSupervisorWake(args, wakes);
-        assert.equal(++sends, 1);
+        sends++;
+        assert.ok(sends <= (failure ? 1 : expectedSends));
+        if (resume && sends === 3) assert.equal(resumePhase, "settled");
         assert.equal(args.threadId, "worker");
         assert.equal(args.mode, "queue");
         assert.match(args.clientRequestId, /^[0-9a-f-]{36}$/);
-        assert.match(args.message, /Issue Runner fixture/);
+        assert.match(
+          args.message,
+          sends === 1
+            ? /Issue Runner fixture/
+            : resume && sends === 2
+              ? /^continue\s*$/
+              : recovery === "invalid"
+                ? /Correct the .* handoff/
+                : /Continue unfinished work/,
+        );
+        assert.ok(!messageKeys.has(args.clientRequestId));
+        messageKeys.add(args.clientRequestId);
+        if (recovery) {
+          const { runs } = (await tool("listRuns")).structuredContent;
+          const { issues } = (
+            await tool("getRunStatus", { runId: runs[0].run.runId })
+          ).structuredContent;
+          const context = issues[0].issue;
+          assert.equal(context.nativeSessionReference, "worker");
+          assert.ok(context.assignmentId);
+          assert.equal(
+            await realpath(context.worktree),
+            await realpath(stageWorktree),
+          );
+          if (sends === 1) initialAssignment = context.assignmentId;
+          else assert.equal(context.assignmentId, initialAssignment);
+        }
         messageKey = args.clientRequestId;
         const receipt = {
           threadId: "worker",
-          messageId: "native-message",
-          runId: "native-run",
+          messageId: "native-message-" + sends,
+          runId: "native-run-" + sends,
           delivery: "started",
           status: "running",
         };
         if (failure === "send") return { ...receipt, ...sendReceiptOverride };
+        if (resume && sends === 2) {
+          assert.equal(interrupts, 1);
+          assert.equal(resumePhase, "resuming");
+          resumePhase = "queued";
+          return { ...receipt, delivery: "queued", status: "queued" };
+        }
         const handoff = JSON.parse(args.message.match(/Handoff path: (.+)/)[1]);
         assert.ok(isAbsolute(handoff));
+        if (sends === 1) {
+          initialHandoff = handoff;
+          if (recovery === "missing") return receipt;
+          if (recovery === "invalid") {
+            await writeFile(handoff, JSON.stringify({ outcome: "invalid" }));
+            return receipt;
+          }
+        } else {
+          if (recovery === "missing") assert.equal(handoff, initialHandoff);
+          if (recovery === "invalid") assert.notEqual(handoff, initialHandoff);
+        }
         await writeFile(
           `${handoff}.tmp`,
           JSON.stringify({
@@ -1437,10 +1997,15 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
         await rename(`${handoff}.tmp`, handoff);
         return receipt;
       }
-      if (name === "t3_queue") return { items: [], nextCursor: null };
+      if (name === "t3_queue")
+        return {
+          items:
+            resumePhase === "queued" ? [{ queuedRunId: "native-run-2" }] : [],
+          nextCursor: null,
+        };
       if (name === "t3_thread_organize") {
         assert.deepEqual(args, { threadId: "worker", action: "archive" });
-        assert.equal(sends, 1);
+        assert.equal(sends, expectedSends);
         assert.equal(++archives, 1);
         return { sequence: 1 };
       }
@@ -1465,6 +2030,8 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       checkout,
       issueLabel: "",
       operationRetry: 0,
+      ...(failure === "recovery-limit" ? { agentRecoveryLimit: 0 } : {}),
+      ...(failure === "correction-limit" ? { handoffCorrectionLimit: 0 } : {}),
       workflow: { review: false },
       tracker: { reservationLabel: "fixture:reserved" },
       agents: { implement: agent, ciRepair: agent, conflictRepair: agent },
@@ -1476,19 +2043,68 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
     );
     await client.connect(transport, { timeout: 10_000 });
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
-    run = cli(["run", "--project", "demo", "--issue", "42"], {
-      log,
-      control: (process) => {
-        child = process;
-      },
-      timeout: 90_000,
-      env: {
-        T3CODE_THREAD_ID: "launcher",
-        NODE_OPTIONS: `--import=${new URL("./fixtures/core-command-preload.mjs", import.meta.url).href}`,
-        FIXTURE_GH_ENTRY: gh,
-        FIXTURE_STATE: stateFile,
-      },
-    });
+    const launchRun = () =>
+      cli(["run", "--project", "demo", "--issue", "42"], {
+        log,
+        control: (process) => {
+          child = process;
+        },
+        timeout: 90_000,
+        env: {
+          T3CODE_THREAD_ID: "launcher",
+          NODE_OPTIONS: `--import=${new URL("./fixtures/core-command-preload.mjs", import.meta.url).href}`,
+          FIXTURE_GH_ENTRY: gh,
+          FIXTURE_STATE: stateFile,
+        },
+      });
+    run = launchRun();
+    void run.catch(() => {});
+    if (resume) {
+      // Wait until the first receipt is recorded in the actual Core checkpoint.
+      const recoveryDirectory = join(launch, "demo", "recovery");
+      const deadline = Date.now() + 20_000;
+      let checkpoint;
+      while (Date.now() < deadline) {
+        if (sends === 1 && existsSync(recoveryDirectory)) {
+          const file = (await readdir(recoveryDirectory)).find((name) =>
+            name.endsWith("-42.json"),
+          );
+          if (file) {
+            const saved = JSON.parse(
+              await readFile(join(recoveryDirectory, file), "utf8"),
+            );
+            if (
+              saved.phase === "implementing" &&
+              saved.assignmentId === initialAssignment &&
+              !saved.uncertainSubmission &&
+              !saved.pendingPrompt
+            ) {
+              checkpoint = saved;
+              break;
+            }
+          }
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(checkpoint, readFileSync(log, "utf8"));
+      assert.equal(checkpoint.roles.implement.sessionid, "worker");
+      assert.equal(checkpoint.invocation.path, initialHandoff);
+      assert.equal(
+        await realpath(checkpoint.worktree),
+        await realpath(stageWorktree),
+      );
+      const { runs } = (await tool("listRuns")).structuredContent;
+      assert.equal(
+        (await tool("endRun", { runId: runs[0].run.runId })).isError,
+        undefined,
+      );
+      assert.equal((await run).code, 1);
+      assert.equal(archives, 0);
+      assert.equal((await stat(stageWorktree)).isDirectory(), true);
+      resumePhase = "resuming";
+      run = launchRun();
+      void run.catch(() => {});
+    }
     // Prevent an early exit from leaving a rejected subprocess promise unhandled.
     void run.catch(() => {});
     let completed, paused;
@@ -1507,6 +2123,10 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       if (!live) continue;
       assert.equal(live.run.project, "demo");
       assert.deepEqual(live.run.selection, { kind: "issue", issueNumber: 42 });
+      if (resumePhase === "queued" && queuedPolls >= 3) {
+        assert.equal(sends, 2);
+        resumePhase = "settled";
+      }
       const status = await tool("getRunStatus", { runId: live.run.runId });
       assert.notEqual(status.isError, true);
       if (!wakes.length) continue;
@@ -1535,16 +2155,24 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       assert.equal(pause.scope.kind, "issue");
       assert.equal(pause.scope.issue.issueNumber, 42);
       assert.equal(launches, 1);
-      assert.equal(sends, failure === "send" ? 1 : 0);
+      assert.equal(sends, failure === "launch" ? 0 : 1);
       assert.equal(archives, 0);
       if (failure === "launch") {
         assert.match(pause.reason.message, /Worktree/);
         assert.ok(pause.reason.message.includes(launchKey));
         assert.ok(pause.reason.message.includes('threadId: "worker"'));
-      } else {
+      } else if (failure === "send") {
         assert.match(pause.reason.message, /acknowledge/);
         assert.ok(pause.reason.message.includes(messageKey));
         assert.equal(pause.scope.issue.nativeSessionReference, "worker");
+      } else {
+        assert.equal(pause.scope.issue.nativeSessionReference, "worker");
+        assert.equal(
+          pause.operation,
+          failure === "recovery-limit"
+            ? "agent_recovery"
+            : "handoff_correction",
+        );
       }
       assert.equal(
         (await tool("endRun", { runId: paused.run.runId })).isError,
@@ -1558,7 +2186,7 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       );
       assert.deepEqual(
         [launches, sends, archives],
-        [1, failure === "send" ? 1 : 0, 0],
+        [1, failure === "launch" ? 0 : 1, 0],
       );
       assert.equal((await stat(stageWorktree)).isDirectory(), true);
       return;
@@ -1584,7 +2212,11 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
       result.output,
       /Core batch completed: .*"event":"batch_completed"/,
     );
-    assert.deepEqual([launches, sends, archives], [1, 1, 1]);
+    assert.deepEqual([launches, sends, archives], [1, expectedSends, 1]);
+    if (resume) {
+      assert.equal(interrupts, 1);
+      assert.ok(queuedPolls >= 3);
+    }
     assert.equal(JSON.parse(await readFile(stateFile, "utf8")).closed, true);
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
   } finally {
@@ -1598,13 +2230,37 @@ async function installedWorkerDelivery(failure, sendReceiptOverride) {
 test("installed Core MCP discovers a Run and exits it after verified Handoff", () =>
   installedWorkerDelivery());
 test("installed Core pauses on mismatched Worker Worktree without repeating launch", () =>
-  installedWorkerDelivery("launch"));
+  installedWorkerDelivery({ failure: "launch" }));
 test("installed Core pauses on malformed delivery receipt and retains its Worker", () =>
-  installedWorkerDelivery("send", { messageId: undefined }));
+  installedWorkerDelivery({
+    failure: "send",
+    sendReceiptOverride: { messageId: undefined },
+  }));
 test("installed Core pauses on a missing native run status without resending", () =>
-  installedWorkerDelivery("send", { status: undefined }));
+  installedWorkerDelivery({
+    failure: "send",
+    sendReceiptOverride: { status: undefined },
+  }));
 test("installed Core pauses on an invalid native run status without resending", () =>
-  installedWorkerDelivery("send", { status: "idle" }));
+  installedWorkerDelivery({
+    failure: "send",
+    sendReceiptOverride: { status: "idle" },
+  }));
+
+test("installed Core recovers a missing Handoff in the same Worker", () =>
+  installedWorkerDelivery({ recovery: "missing" }));
+test("installed Core corrects invalid Handoff evidence in the same Worker", () =>
+  installedWorkerDelivery({ recovery: "invalid" }));
+test("installed Core preserves its recovery limit", () =>
+  installedWorkerDelivery({ failure: "recovery-limit", recovery: "missing" }));
+test("installed Core preserves its correction limit", () =>
+  installedWorkerDelivery({
+    failure: "correction-limit",
+    recovery: "invalid",
+  }));
+
+test("installed Core resumes persisted work while the old Turn stops and recovers only after the queued Turn settles", () =>
+  installedWorkerDelivery({ resume: true, recovery: "missing" }));
 
 test("custom-only browser login and status preserve private endpoint credentials", async () => {
   const { cli, home } = await cliFixture();
