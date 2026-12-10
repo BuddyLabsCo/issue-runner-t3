@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { createPlatformAdapter } from "../../dist/adapter.js";
+import { pathToFileURL } from "node:url";
+const { createPlatformAdapter } = await import(
+  process.env.TEST_ADAPTER_ENTRY
+    ? pathToFileURL(process.env.TEST_ADAPTER_ENTRY).href
+    : "../../dist/adapter.js"
+);
 
 const [
   endpoint,
@@ -14,7 +19,9 @@ const start = () =>
     label: "test",
     signal: new AbortController().signal,
   });
-if (scenario === "wrong-project") {
+if (scenario === "invalid-profile") {
+  await assert.rejects(start(), /Expected t3 start/);
+} else if (scenario === "wrong-project") {
   await assert.rejects(
     start(),
     /unverified threadId: "task".*acknowledge an idle Worker Thread launch/,

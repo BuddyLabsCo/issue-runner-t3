@@ -3813,6 +3813,157 @@ async function projectInitFixture() {
   };
 }
 
+test("installed Worker profiles round-trip typed model options and reject incorrect receipts", async () => {
+  const { checkout, configPath, request, init, cli } =
+    await projectInitFixture();
+  const inherited = [
+    { id: "effort", value: "high" },
+    { id: "fastMode", value: false },
+    { id: "ultracode", value: true },
+    { id: "choice", value: "true" },
+  ];
+  request.capabilities.inheritedOptions = inherited;
+  request.capabilities.providers[0].models
+    .find((model) => model.id === "current")
+    .options.push(
+      { id: "fastMode", values: [false, true] },
+      { id: "ultracode", values: [false, true] },
+      { id: "choice", values: ["true", "false"] },
+    );
+  let expected = inherited,
+    returned = inherited,
+    launches = 0,
+    workerReads = 0,
+    sends = 0;
+  const server = await adapterProject(
+    checkout,
+    (name, args) => {
+      if (name === "t3_thread_read") {
+        if (args.threadId === "launcher")
+          return { thread: { threadId: "launcher", projectId: "project" } };
+        workerReads++;
+        return {
+          thread: {
+            threadId: "task",
+            projectId: "project",
+            worktreePath: checkout,
+            activeRunId: null,
+            status: "idle",
+            archived: false,
+            parentThreadId: null,
+            title: "test",
+            providerInstanceId: "fixture",
+            model: "current",
+          },
+        };
+      }
+      if (name === "t3_thread_launch") {
+        launches++;
+        assert.deepEqual(args.modelSelection, {
+          instanceId: "fixture",
+          model: "current",
+          options: expected,
+        });
+        return {
+          threadId: "task",
+          projectId: "project",
+          runId: null,
+          status: null,
+          modelSelection: {
+            instanceId: "fixture",
+            model: "current",
+            options: returned,
+          },
+        };
+      }
+      if (name === "t3_thread_send") {
+        sends++;
+        return {
+          threadId: "task",
+          messageId: "message",
+          runId: "run",
+          delivery: "queued",
+          status: "queued",
+        };
+      }
+      assert.fail(`Unexpected T3 tool ${name}`);
+    },
+    checkout,
+  );
+  try {
+    request.mcpUrl = server.endpoint;
+    assert.equal(
+      (await cli(["auth", "login", server.endpoint], { approve })).code,
+      0,
+    );
+    const result = await init(request);
+    assert.equal(result.code, 0, result.output);
+    const draft = JSON.parse(result.output);
+    const config = parse(draft.configYaml);
+    const generated = config.agents.implement.start;
+    for (const profile of Object.values(config.agents)) {
+      assert.equal(profile.start, generated);
+      assert.equal(profile.resume, "t3 resume {sessionref}");
+    }
+    const run = async (scenario, command) => {
+      launches = workerReads = sends = 0;
+      const result = await cli([server.endpoint, scenario, command], {
+        cwd: checkout,
+        entry: fileURLToPath(
+          new URL("./fixtures/receipt-check.mjs", import.meta.url),
+        ),
+        env: { TEST_ADAPTER_ENTRY: join(packageRoot, "dist", "adapter.js") },
+      });
+      assert.equal(result.code, 0, result.output);
+      assert.equal(launches, scenario === "invalid-profile" ? 0 : 1);
+      assert.equal(workerReads, scenario.startsWith("valid-") ? 2 : 0);
+      assert.equal(sends, scenario.startsWith("valid-") ? 1 : 0);
+    };
+    config.agents.review.start =
+      "t3 start --provider fixture --model current --option effort=high --boolean-option fastMode=true --boolean-option ultracode=false --option choice=false";
+    draft.configYaml = stringify(config);
+    const initialized = await init({ ...request, approvedDraft: draft });
+    assert.equal(initialized.code, 0, initialized.output);
+    const saved = parse(await readFile(configPath, "utf8"));
+    for (const [role, profile] of Object.entries(saved.agents)) {
+      assert.equal(
+        profile.start,
+        role === "review" ? config.agents.review.start : generated,
+      );
+      assert.equal(profile.resume, "t3 resume {sessionref}");
+    }
+    await run("valid-inherited-options", saved.agents.implement.start);
+    expected = [
+      { id: "effort", value: "high" },
+      { id: "fastMode", value: true },
+      { id: "ultracode", value: false },
+      { id: "choice", value: "false" },
+    ];
+    returned = Object.fromEntries(expected.map(({ id, value }) => [id, value]));
+    await run("valid-edited-options", saved.agents.review.start);
+    for (const receipt of [
+      { effort: "high", fastMode: "true", ultracode: "false", choice: "false" },
+      { effort: "high", fastMode: true, ultracode: false, choice: false },
+      { effort: "high", fastMode: true, choice: "false" },
+      { effort: "high", fastMode: false, ultracode: false, choice: "false" },
+    ]) {
+      returned = receipt;
+      await run("launch-invalid-typed-options", saved.agents.review.start);
+    }
+    for (const invalid of [
+      "--boolean-option fastMode=1",
+      "--boolean-option fastMode=true --option fastMode=true",
+    ]) {
+      await run(
+        "invalid-profile",
+        `t3 start --provider fixture --model current ${invalid}`,
+      );
+    }
+  } finally {
+    await server.close();
+  }
+});
+
 test("installed Skill drafts and initializes an approved Core Project without overwriting it", async () => {
   const {
     checkout,

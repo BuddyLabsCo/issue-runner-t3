@@ -395,6 +395,57 @@ test("invalid effective Core and T3 settings never overwrite the original config
   assert.deepEqual(authorized, []);
 });
 
+test("delivery rejects missing, ambiguous and incorrectly typed model options", async (t) => {
+  const {
+    request,
+    config,
+    original,
+    configPath,
+    tracker,
+    authorize,
+    authorized,
+  } = await fixture(t);
+  const model = request.capabilities.providers[0].models.find(
+    ({ id }) => id === "old",
+  );
+  model.options.push(
+    { id: "toggle", values: [true, false] },
+    { id: "choice", values: ["true", "false"] },
+    { id: "missing" },
+    { id: "mixed", values: [true, "true"] },
+    { id: "duplicate", values: [false, true] },
+    { id: "duplicate", values: ["false", "true"] },
+  );
+  for (const options of [
+    "--option toggle=false",
+    "--boolean-option choice=true",
+    "--boolean-option toggle=yes",
+    "--boolean-option missing=true",
+    "--boolean-option unknown=true",
+    "--boolean-option mixed=true",
+    "--boolean-option duplicate=true",
+    "--option toggle=true --boolean-option toggle=false",
+  ]) {
+    config.agents.implement.start = `t3 start --provider fixture --model old ${options}`;
+    await assert.rejects(
+      () =>
+        prepareDelivery(
+          {
+            ...request,
+            originalConfigYaml: original,
+            configYaml: stringify(config),
+          },
+          tracker,
+          authorize,
+        ),
+      /Worker profile: implement/,
+      options,
+    );
+    assert.equal(await readFile(configPath, "utf8"), original);
+  }
+  assert.deepEqual(authorized, []);
+});
+
 test("an unadvertised or mismatched capability snapshot cannot authorize delivery", async (t) => {
   const { request, original, configPath, tracker, authorize, authorized } =
     await fixture(t);

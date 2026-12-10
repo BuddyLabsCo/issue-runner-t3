@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import { isDeepStrictEqual, parseArgs, promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   adapterContractVersion,
@@ -17,6 +17,7 @@ import {
 } from "issue-runner-core/adapter";
 import { checkAuthorization } from "./authorization.js";
 import { normalizeEndpoint } from "./credentials.js";
+import { startSelection } from "./model-selection.js";
 import {
   ThreadNotFoundError,
   nativeId,
@@ -41,38 +42,8 @@ import {
 
 export const contractVersion = adapterContractVersion;
 
-const startUsage =
-  "Expected t3 start --provider <instance-id> --model <model> [--option <id>=<value>].";
 const busyThreadMessage =
   "Saved T3 thread is busy or its idle state is unconfirmed. Finish or stop the turn in T3.";
-function startSelection(args: string[]) {
-  const { values } = parseArgs({
-    args,
-    options: {
-      provider: { type: "string" },
-      model: { type: "string" },
-      option: { type: "string", multiple: true },
-    },
-  });
-  if (!values.provider || !values.model) throw new Error(startUsage);
-  const options = (values.option ?? []).map((option) => {
-    const separator = option.indexOf("=");
-    if (separator <= 0 || separator === option.length - 1)
-      throw new Error(startUsage);
-    return {
-      id: option.slice(0, separator),
-      value: option.slice(separator + 1),
-    };
-  });
-  if (new Set(options.map(({ id }) => id)).size !== options.length)
-    throw new Error(startUsage);
-  return {
-    instanceId: values.provider,
-    model: values.model,
-    ...(options.length ? { options } : {}),
-  };
-}
-
 function matchesModelSelection(
   received: unknown,
   expected: ReturnType<typeof startSelection>,
@@ -350,9 +321,7 @@ async function launchWorker(
   cwd: string,
   options: SessionOptions,
 ) {
-  const [tool, action, ...args] = options.command.trim().split(/\s+/);
-  if (tool !== "t3" || action !== "start") throw new Error(startUsage);
-  const modelSelection = startSelection(args);
+  const modelSelection = startSelection(options.command);
   const clientRequestId = randomUUID();
   let identity = "";
   try {
