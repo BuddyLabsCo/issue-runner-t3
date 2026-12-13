@@ -52,9 +52,16 @@ Use the exact name `issue-runner-mcp` so both Agent profiles can find the server
 }
 ```
 
-On Windows, use `node` as the command to bypass the npm `.cmd` shim for stdio. Pass the absolute path to `issue-runner-agent-t3/dist/cli.js` under `npm root -g` as the first argument, followed by `mcp`.
+On **Windows**, use `node` and replace `C:/npm/node_modules` with the output of `npm root -g`, using forward slashes.
 
-Verify the connection by calling `listRuns` through the harness. An empty `runs` array is valid. Both roles can query `listRuns` and `getRunStatus`. Only the Supervisor may use `respondToPause` and `endRun`.
+```json
+{
+  "issue-runner-mcp": {
+    "command": "node",
+    "args": ["C:/npm/node_modules/issue-runner-agent-t3/dist/cli.js", "mcp"]
+  }
+}
+```
 
 Run `issue-runner-t3 --help` for the CLI commands.
 
@@ -91,6 +98,6 @@ agents:
   # Same settings for review, ciRepair, conflictRepair and documentation.
 ```
 
-Use `--option <id>=<value>` for string choices and `--boolean-option <id>=true|false` for Boolean options, based on the selected model's advertised values. For example, `--option effort=high --boolean-option fastMode=false` preserves the string and Boolean types. Even `--option choice=true` is a string. Update existing Boolean settings from `--option` to `--boolean-option` before running.
+Use `--option <id>=<value>` for each model setting, e.g. `--option effort=high --option fastMode=false`.
 
 See the [code architecture](docs/code-architecture.md) for module ownership and the [T3 protocol](docs/t3-protocol.md) for native interfaces and interaction sequences.
