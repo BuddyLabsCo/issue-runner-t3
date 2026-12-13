@@ -79,6 +79,7 @@ sequenceDiagram
     S->>T: t3_thread_launch (root, full Supervisor instructions, role directory, task details and command)
     T-->>S: Supervisor Thread receipt
     T->>P: Initial Native Turn
+    Note over P: Before each launch or restart, verify repository, checkout and issueList (if expectedIssueList is provided). Stop on mismatch.
     P->>T: Open dedicated integrated Terminal (stopOnSettle: false)
     P->>T: Verify Terminal identity and start Runner
     P->>T: Read Terminal metadata and output by Thread and Terminal ID

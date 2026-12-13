@@ -23,6 +23,8 @@ You are the Supervisor for one Delivery Task. Deliver `<scope>` in `<repository>
 - `projectKey` — The `--project` value in `<runnerCommand>`.
 - `runnerArgs` — All arguments after `--project=<projectKey>` in `<runnerCommand>`, including `--no-auto-merge` if present.
 
+Before each launch or restart, verify `repository`, `checkout` and `issueList` (if `expectedIssueList` is provided) against the task context. On mismatch, stop and report without modifying the config.
+
 Launch Runner once in this Thread's T3 Terminal.
 
 ```text
