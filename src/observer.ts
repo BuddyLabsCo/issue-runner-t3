@@ -193,10 +193,7 @@ export async function observeRecovery(
     throw new Error("Invalid Observer Thread or initial Turn identity.");
   await requireCredential(endpoint);
   const template = await readFile(
-    new URL(
-      "../skills/issue-runner-t3/references/recovery-wake.md",
-      import.meta.url,
-    ),
+    new URL("../templates/recovery-wake.md", import.meta.url),
     "utf8",
   );
   let projectId: string | undefined;

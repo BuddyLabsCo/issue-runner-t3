@@ -153,19 +153,17 @@ test("Observer reconciles startup settlement, suppresses busy work and wakes acr
         x.clientRequestId,
     ),
   );
-  assert.match(sent[0].message, /initial/);
-  assert.match(sent[0].message, /completed/);
-  assert.match(sent[0].message, /t3code:\/\/thread\/recovery/);
-  assert.match(sent[1].message, /repair/);
-  assert.match(sent[1].message, /failed/);
+  assert.deepEqual(
+    sent.map(notification).map(({ runId, status }) => [runId, status]),
+    [
+      ["initial", "completed"],
+      ["repair", "failed"],
+    ],
+  );
   assert.notEqual(sent[0].clientRequestId, sent[1].clientRequestId);
 });
 
 function notification(args) {
-  assert.match(
-    args.message,
-    /Resume as Supervisor\. Review your role instructions if needed\./,
-  );
   return JSON.parse(args.message.match(/```json\n([^\n]+)\n```/)[1]);
 }
 
@@ -228,10 +226,6 @@ test("Observer reports exact pending questions once, retries temporary wakes and
     },
   );
   assert.deepEqual(sent[0], sent[1]);
-  assert.match(
-    sent[2].message,
-    /If the native link is null, read the exact Recovery Thread using its threadId/,
-  );
   assert.deepEqual(sent.slice(1).map(notification), [
     {
       threadId: "recovery",

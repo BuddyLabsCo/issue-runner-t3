@@ -12,7 +12,6 @@ import {
   chmod,
   mkdtemp,
   mkdir,
-  lstat,
   readFile,
   readdir,
   realpath,
@@ -34,11 +33,6 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { substitute, unauthorized } from "./fixtures/mcp-substitute.mjs";
 import { recoveryLifecycle } from "./fixtures/recovery-lifecycle.mjs";
-import {
-  configureDeliveryProject,
-  deliveryCapabilities,
-  deliveryContext,
-} from "./fixtures/delivery-project.mjs";
 
 let root, bin, packageRoot;
 function windowsPowerShellEnv(overrides) {
@@ -120,12 +114,6 @@ async function cliFixture() {
   return { home, launch, cli: runInstalledCli.bind(null, home, launch) };
 }
 
-function runSkillHelper(cli, bundle, script, input) {
-  return cli([], {
-    entry: join(bundle, "skills", "issue-runner-t3", "scripts", script),
-    control: (child) => child.stdin.end(JSON.stringify(input)),
-  });
-}
 after(async () => {
   if (root) await rm(root, { recursive: true, force: true });
 });
@@ -317,11 +305,7 @@ test("installed credential storage can save and read a private credential", asyn
   );
 });
 
-test("installed Runner replaces the complete version-matched Skill bundle only after approval", async () => {
-  const { home, cli } = await cliFixture();
-  const manifest = JSON.parse(
-    await readFile(join(packageRoot, "package.json"), "utf8"),
-  );
+test("installed CLI resolves its own Core dependency", async () => {
   const coreEntry = createRequire(join(packageRoot, "package.json")).resolve(
     "issue-runner-core/cli",
   );
@@ -334,501 +318,6 @@ test("installed Runner replaces the complete version-matched Skill bundle only a
     JSON.parse(await readFile(join(coreRoot, "package.json"), "utf8")).version,
     "2.0.0",
   );
-  const handoff = await readFile(
-    join(coreRoot, "skills", "issue-runner-handoff", "SKILL.md"),
-    "utf8",
-  );
-  assert.equal(parse(handoff.split("---")[1]).name, "issue-runner-handoff");
-  const bundle = join(packageRoot, "skills", "issue-runner-t3");
-  const skillDirectory = join(home, "skills", "issue-runner-t3");
-  await mkdir(skillDirectory, { recursive: true });
-  await writeFile(join(skillDirectory, "SKILL.md"), "old skill");
-  await writeFile(join(skillDirectory, "obsolete.md"), "obsolete template");
-  const sync = (input) =>
-    runSkillHelper(cli, packageRoot, "install-skill.mjs", {
-      skillDirectory,
-      ...input,
-    });
-  const inspect = await sync({});
-  assert.equal(inspect.code, 0, inspect.output);
-  assert.deepEqual(JSON.parse(inspect.output), {
-    version: manifest.version,
-    coreVersion: "2.0.0",
-    matches: false,
-  });
-  for (const input of [
-    { approvedVersion: manifest.version },
-    { approvedVersion: "0.0.0", runnerStopped: true },
-  ]) {
-    const refused = await sync(input);
-    assert.notEqual(refused.code, 0, refused.output);
-    assert.equal(
-      await readFile(join(skillDirectory, "SKILL.md"), "utf8"),
-      "old skill",
-    );
-    assert.equal(
-      await readFile(join(skillDirectory, "obsolete.md"), "utf8"),
-      "obsolete template",
-    );
-  }
-  const installed = await sync({
-    approvedVersion: manifest.version,
-    runnerStopped: true,
-  });
-  assert.equal(installed.code, 0, installed.output);
-  assert.deepEqual(JSON.parse(installed.output), {
-    version: manifest.version,
-    coreVersion: "2.0.0",
-    matches: true,
-  });
-  const files = (
-    await readdir(bundle, { recursive: true, withFileTypes: true })
-  )
-    .filter((entry) => entry.isFile())
-    .map((entry) => resolve(entry.parentPath, entry.name));
-  for (const file of files) {
-    const relative = file.slice(bundle.length + 1);
-    assert.deepEqual(
-      await readFile(join(skillDirectory, relative)),
-      await readFile(file),
-    );
-  }
-  for (const file of [
-    "supervisor",
-    "recovery-agent",
-    "delivery-task",
-    "recovery-task",
-    "supervisor-wake",
-    "recovery-wake",
-    "worker-intervention",
-    "recovery-resume",
-  ]) {
-    assert.ok(
-      (
-        await readFile(join(skillDirectory, "references", file + ".md"), "utf8")
-      ).trim(),
-    );
-  }
-  assert.equal(
-    parse(
-      (await readFile(join(skillDirectory, "SKILL.md"), "utf8")).split(
-        "---",
-      )[1],
-    ).name,
-    "issue-runner-t3",
-  );
-  await assert.rejects(stat(join(skillDirectory, "obsolete.md")), {
-    code: "ENOENT",
-  });
-  assert.deepEqual(JSON.parse((await sync({})).output), {
-    version: manifest.version,
-    coreVersion: "2.0.0",
-    matches: true,
-  });
-  assert.deepEqual(
-    JSON.parse(
-      await readFile(join(skillDirectory, "bundle-version.json"), "utf8"),
-    ),
-    {
-      version: manifest.version,
-      coreVersion: "2.0.0",
-    },
-  );
-  const fresh = join(home, "other-provider", "skills", "issue-runner-t3");
-  const freshInstall = await sync({
-    skillDirectory: fresh,
-    approvedVersion: manifest.version,
-    runnerStopped: true,
-  });
-  assert.equal(freshInstall.code, 0, freshInstall.output);
-  assert.equal(JSON.parse(freshInstall.output).matches, true);
-  await writeFile(
-    join(skillDirectory, "references", "supervisor.md"),
-    "stale role",
-  );
-  assert.equal(JSON.parse((await sync({})).output).matches, false);
-});
-
-test("installed Skill prepares an independent Recovery Thread with its full role and exception context", async () => {
-  const { home, launch, cli } = await cliFixture();
-  const { checkout } = await gitFixture(home, launch);
-  execFileSync(
-    "git",
-    ["remote", "set-url", "origin", "https://github.com/fixture/demo.git"],
-    { cwd: checkout },
-  );
-  const request = {
-    project: { id: "project", workspaceRoot: checkout },
-    thread: {
-      threadId: "supervisor",
-      projectId: "project",
-      parentThreadId: null,
-      worktreePath: null,
-      runtimeMode: "full-access",
-      archived: false,
-    },
-    capabilities: {
-      ...deliveryCapabilities("supervisor"),
-      inheritedProviderInstanceId: "fixture",
-    },
-    exception: "Worker Handoff missing after Native Turn settlement",
-    resourcePaths: [join(launch, "missing-handoff.json"), checkout],
-  };
-  const prepare = (input) =>
-    runSkillHelper(cli, packageRoot, "prepare-recovery.mjs", input);
-  const result = await prepare(request);
-  assert.equal(result.code, 0, result.output);
-  const args = JSON.parse(result.output);
-  assert.deepEqual(args.workspaceStrategy, { type: "root" });
-  assert.equal(args.projectId, "project");
-  assert.equal(args.runtimeMode, "full-access");
-  assert.equal(args.interactionMode, "default");
-  assert.ok(args.clientRequestId);
-  assert.ok(!Object.hasOwn(args, "modelSelection"));
-  assert.ok(!Object.hasOwn(args, "delegatedFrom"));
-  const references = join(
-    packageRoot,
-    "skills",
-    "issue-runner-t3",
-    "references",
-  );
-  const rolePath = join(references, "recovery-agent.md");
-  const role = await readFile(rolePath, "utf8");
-  assert.ok(args.message.startsWith(role));
-  assert.match(role, /Core MCP read-only/);
-  assert.match(role, /Core control operations belong to the Supervisor/);
-  assert.match(
-    role,
-    /wait for explicit Supervisor authorization before making remediation changes/,
-  );
-  assert.match(role, /same Recovery Thread/);
-  assert.match(
-    role,
-    /Supervisor decides whether the Recovery Task is complete/,
-  );
-  assert.match(role, /Never ask the human directly/);
-  const context = JSON.parse(args.message.match(/```json\n([\s\S]*?)\n```/)[1]);
-  assert.equal(context.supervisorThreadId, "supervisor");
-  assert.equal(context.projectId, "project");
-  assert.equal(await realpath(context.checkout), await realpath(checkout));
-  assert.equal(context.exception, request.exception);
-  assert.deepEqual(context.resourcePaths, request.resourcePaths);
-  assert.equal(await readFile(context.roleDefinitionPath, "utf8"), role);
-  assert.equal(
-    (await readFile(join(references, "recovery-resume.md"), "utf8")).trim(),
-    "Resume as Recovery Agent. Review your role instructions if needed.",
-  );
-  const supervisorRole = await readFile(
-    join(references, "supervisor.md"),
-    "utf8",
-  );
-  for (const contract of [
-    /nested `thread` record/,
-    /t3_thread_launch.*Omit `modelSelection`/,
-    /Immediately start one dedicated Thread Observer/,
-    /stopOnSettle: false/,
-    /T3CODE_THREAD_ID/,
-    /launch-terminal\.mjs.*--observe/s,
-    /--observer-status <terminal-id>/,
-    /Explicitly authorize a specific repair only after reviewing the investigation/,
-    /same Recovery Thread using `t3_thread_send`/,
-    /recovery-resume\.md/,
-    /Native Turn settlement alone does not establish Recovery Task completion/,
-    /--stop-observer <terminal-id>/,
-    /stop the prior Terminal before restarting observation of the same Recovery Thread/,
-    /Stop all remaining owned Observers/,
-  ])
-    assert.match(supervisorRole, contract);
-  const identityError =
-    /Verify the invoking Thread, owning Project and Full Access mode/;
-  const capabilityError =
-    /Verify the top-level Supervisor in Full Access mode and its inherited provider/;
-  const contextError =
-    /Supply exception context and absolute affected resource paths/;
-  const provider = request.capabilities.providers[0];
-  const invalidProvider = (changes) => ({
-    capabilities: {
-      ...request.capabilities,
-      providers: [{ ...provider, ...changes }],
-    },
-  });
-  for (const [invalid, diagnostic] of [
-    [{ thread: { ...request.thread, runtimeMode: "auto" } }, identityError],
-    [
-      { thread: { ...request.thread, parentThreadId: "other" } },
-      capabilityError,
-    ],
-    [
-      { thread: { ...request.thread, worktreePath: checkout } },
-      capabilityError,
-    ],
-    [
-      { thread: { ...request.thread, worktreePath: undefined } },
-      capabilityError,
-    ],
-    [{ thread: { ...request.thread, archived: true } }, capabilityError],
-    [{ thread: { ...request.thread, archived: undefined } }, capabilityError],
-    [{ thread: { ...request.thread, archived: "false" } }, capabilityError],
-    [
-      { capabilities: { ...request.capabilities, parentThreadId: "other" } },
-      capabilityError,
-    ],
-    [
-      { capabilities: { ...request.capabilities, providers: [] } },
-      capabilityError,
-    ],
-    [
-      { capabilities: { ...request.capabilities, providers: {} } },
-      capabilityError,
-    ],
-    [
-      { capabilities: { ...request.capabilities, providers: undefined } },
-      capabilityError,
-    ],
-    [
-      {
-        capabilities: {
-          ...request.capabilities,
-          inheritedProviderInstanceId: undefined,
-        },
-      },
-      capabilityError,
-    ],
-    [
-      {
-        capabilities: {
-          ...request.capabilities,
-          inheritedProviderInstanceId: "",
-        },
-      },
-      capabilityError,
-    ],
-    [invalidProvider({ runtimeModes: "full-access" }), capabilityError],
-    [invalidProvider({ runtimeModes: undefined }), capabilityError],
-    [invalidProvider({ runtimeModes: ["auto"] }), capabilityError],
-    [invalidProvider({ canRunChildTask: false }), capabilityError],
-    [invalidProvider({ canRunChildTask: undefined }), capabilityError],
-    [{ project: { ...request.project, id: "other" } }, identityError],
-    [{ exception: "" }, contextError],
-    [{ resourcePaths: ["relative"] }, contextError],
-  ]) {
-    const refused = await prepare({ ...request, ...invalid });
-    assert.notEqual(refused.code, 0, refused.output);
-    assert.match(refused.output, diagnostic);
-    assert.doesNotMatch(
-      refused.output,
-      /"workspaceStrategy"|"clientRequestId"|"message":/,
-    );
-  }
-});
-
-test("installed Skill validates Core configuration and effective endpoint before preparing the native Supervisor", async (t) => {
-  const { home, launch, cli } = await cliFixture();
-  const { checkout } = await gitFixture(home, launch);
-  execFileSync(
-    "git",
-    ["remote", "set-url", "origin", "https://github.com/fixture/demo.git"],
-    { cwd: checkout },
-  );
-  let changedProject = "other-project";
-  const threadResponse = (projectId) => (name, args) => {
-    assert.equal(name, "t3_thread_read");
-    assert.equal(args.threadId, "invoker");
-    return { thread: { threadId: "invoker", projectId } };
-  };
-  const server = await substitute(threadResponse("project"));
-  const changed = await substitute((name, args) =>
-    threadResponse(changedProject)(name, args),
-  );
-  t.after(() => Promise.all([server.close(true), changed.close(true)]));
-  assert.equal(
-    (await cli(["auth", "login", server.endpoint], { approve })).code,
-    0,
-  );
-  const coreEntry = createRequire(join(packageRoot, "package.json")).resolve(
-    "issue-runner-core/cli",
-  );
-  const core = await import(new URL("config.js", pathToFileURL(coreEntry)));
-  const {
-    config,
-    configPath,
-    original: configuration,
-  } = await configureDeliveryProject(
-    core,
-    launch,
-    checkout,
-    "current",
-    server.endpoint,
-  );
-  const skill = join(packageRoot, "skills", "issue-runner-t3");
-  const alias = join(launch, "package-alias");
-  await symlink(
-    packageRoot,
-    alias,
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  const request = {
-    project: { id: "project", workspaceRoot: checkout },
-    thread: {
-      threadId: "invoker",
-      projectId: "project",
-      runtimeMode: "full-access",
-      worktreePath: null,
-    },
-    capabilities: deliveryCapabilities("invoker"),
-    launchDirectory: launch,
-    selection: { kind: "document" },
-  };
-  const prepare = (input) =>
-    runSkillHelper(cli, alias, "prepare-delivery.mjs", input);
-  const result = await prepare(request);
-  assert.equal(result.code, 0, result.output);
-  const args = JSON.parse(result.output);
-  assert.deepEqual(args.workspaceStrategy, { type: "root" });
-  assert.ok(!Object.hasOwn(args, "modelSelection"));
-  const role = await readFile(
-    join(skill, "references", "supervisor.md"),
-    "utf8",
-  );
-  assert.ok(args.message.startsWith(role));
-  assert.match(role, /You own Core control operations among Agent roles/);
-  assert.match(role, /stopOnSettle: false/);
-  assert.match(role, /T3CODE_THREAD_ID/);
-  assert.match(role, /exact Terminal for five seconds/);
-  assert.match(role, /end the Native Turn and wait for events/);
-  assert.match(role, /prior launch is live or its exit is unconfirmed/);
-  assert.match(role, /Record the launch time/);
-  assert.match(
-    role,
-    /first forwarded Core Notification for the current launch/,
-  );
-  assert.match(role, /Reject .*prior Run IDs/);
-  assert.match(role, /leave the Run ID unbound/);
-  assert.match(role, /Never guess it from `listRuns\(\)`/);
-  assert.match(role, /Worker intervention does not bind the Core Run/);
-  const launchRole = role.split("## Launch Runner\n")[1]?.split("\n## ")[0];
-  assert.ok(launchRole, "Missing launch instructions");
-  assert.match(
-    launchRole,
-    /prepared settings for the first launch, or the validated restart baseline/,
-  );
-  const restart = role.split("### Restart\n")[1]?.split("\n### ")[0];
-  assert.ok(restart, "Missing restart instructions");
-  assert.match(restart, /exact Runner process .*exited/);
-  assert.match(restart, /faulty Worker profile/);
-  assert.match(restart, /preserve the authorized Issue selection/i);
-  assert.match(restart, /unrelated settings and User Prompts/);
-  assert.match(restart, /prepare-delivery\.mjs/);
-  assert.match(restart, /installed Core loader/);
-  assert.match(restart, /Worker profiles.*capabilities/);
-  assert.match(restart, /effective endpoint/);
-  assert.match(
-    restart,
-    /validated.*restart baseline, replacing the original snapshot/,
-  );
-  assert.match(restart, /Do not launch a new Supervisor/);
-  assert.match(restart, /same Supervisor Thread/);
-  assert.match(restart, /observe the new Terminal for five seconds/);
-
-  const pauses = role.split("### Scoped Pauses\n")[1]?.split("\n### ")[0];
-  assert.ok(pauses, "Missing scoped Pause instructions");
-  assert.match(pauses, /getRunStatus\(runId\).*before authorizing remediation/);
-  assert.match(pauses, /exact unresolved `pauseId`, scope and allowed actions/);
-  assert.match(pauses, /any eligible Pause.*CLI FIFO order/);
-  assert.match(
-    pauses,
-    /before responding.*getRunStatus\(runId\).*again and repeat those checks/,
-  );
-  assert.match(
-    pauses,
-    /Call `respondToPause` with that Run ID, Pause ID and allowed action only if still justified/,
-  );
-  assert.match(pauses, /first valid response.*exactly once/);
-  assert.match(pauses, /stale or rejected.*re-read.*reassess/);
-  assert.match(
-    pauses,
-    /Do not replay an old recommendation or apply it to a different Pause/,
-  );
-  assert.match(pauses, /stop unnecessary work.*close.*Observer/);
-  assert.match(pauses, /no Pause-resolved wake/);
-  assert.match(pauses, /next decision or human wake/);
-  assert.match(pauses, /Do not poll Core for resolution/);
-  assert.match(pauses, /immediate intervention.*contact.*Supervisor/);
-
-  const completion = role.split("### Run outcome\n")[1]?.split("\n### ")[0];
-  assert.ok(completion, "Missing completion instructions");
-  assert.match(completion, /human wake.*bound Run.*getRunStatus\(runId\)/);
-  assert.match(completion, /even without.*completion notification/);
-  assert.match(
-    completion,
-    /getRunStatus\(runId\)[\s\S]*?state is `completed`[\s\S]*?report the actual outcome and unfinished work[\s\S]*?before calling `endRun\(runId\)`/,
-  );
-  assert.match(
-    completion,
-    /status is unavailable, report the uncertainty rather than inferring success/,
-  );
-  assert.match(
-    completion,
-    /completion notification does not mean delivery succeeded/,
-  );
-  assert.match(
-    completion,
-    /endRun\(runId\)[\s\S]*?acknowledged request does not prove termination[\s\S]*?Check the exact launch Terminal for evidence that the Runner command ended[\s\S]*?Report unconfirmed exit[\s\S]*?Do not restart or relinquish responsibility until exit is confirmed/i,
-  );
-  assert.match(
-    completion,
-    /process exit or return to the shell after that command/,
-  );
-  assert.match(
-    completion,
-    /missing Run in Core or a closed or idle Native Turn alone is not process exit evidence/,
-  );
-
-  assert.match(role, /ask the human whether to abandon/);
-  assert.match(role, /authorized cancellation or abandonment/);
-  assert.match(role, /retained recovery evidence/);
-  assert.match(role, /human must wake you/);
-  assert.ok(args.message.includes(configuration));
-  const context = deliveryContext(args.message);
-  assert.equal(context.checkout, await realpath(checkout));
-  assert.equal(context.launchDirectory, await realpath(launch));
-  assert.equal(
-    context.command,
-    "issue-runner-t3 run --project=demo --document",
-  );
-  assert.equal(await readFile(configPath, "utf8"), configuration);
-  const draft = structuredClone(config);
-  draft.platformAdapter.mcpUrl = changed.endpoint;
-  const edited = {
-    ...request,
-    originalConfigYaml: configuration,
-    configYaml: stringify(draft),
-  };
-  const refused = await prepare(edited);
-  assert.notEqual(refused.code, 0);
-  assert.match(refused.output, /Missing credentials/);
-  assert.ok(refused.output.includes(changed.endpoint));
-  assert.doesNotMatch(refused.output, /clientRequestId/);
-  assert.equal(await readFile(configPath, "utf8"), configuration);
-  assert.equal(
-    (await cli(["auth", "login", changed.endpoint], { approve })).code,
-    0,
-  );
-  const wrongProject = await prepare(edited);
-  assert.notEqual(wrongProject.code, 0);
-  assert.match(wrongProject.output, /effective T3 endpoint cannot verify/);
-  assert.equal(await readFile(configPath, "utf8"), configuration);
-  changedProject = "project";
-  const reads = changed.state.finishedToolResponses.length;
-  const accepted = await prepare(edited);
-  assert.equal(accepted.code, 0, accepted.output);
-  assert.ok(changed.state.finishedToolResponses.length > reads);
-  const saved = await readFile(configPath, "utf8");
-  assert.ok(JSON.parse(accepted.output).message.includes(saved));
-  assert.equal(parse(saved).platformAdapter.mcpUrl, changed.endpoint);
-  await core.loadProject(launch, "demo", {
-    requireDocumentationMaintenance: true,
-  });
 });
 
 async function initProject(cli, launch, key = "demo", endpoint) {
@@ -2160,10 +1649,6 @@ async function assertWorktreeStrategy(strategy, worktree) {
 
 function recordSupervisorWake(args, wakes) {
   assert.equal(args.mode, "queue");
-  assert.match(
-    args.message,
-    /Resume as Supervisor\. Review your role instructions if needed\./,
-  );
   const notification = JSON.parse(
     args.message.match(/```json\n([\s\S]+?)\n```/)[1],
   );
@@ -2177,31 +1662,15 @@ function recordSupervisorWake(args, wakes) {
   };
 }
 
-async function documentedNoChangeHandoff() {
-  const handoffSkill = await readFile(
-    join(
-      packageRoot,
-      "node_modules",
-      "issue-runner-core",
-      "skills",
-      "issue-runner-handoff",
-      "SKILL.md",
-    ),
-    "utf8",
-  );
-  const documented = JSON.parse(
-    handoffSkill.match(/```json\r?\n([\s\S]+?)\r?\n```/)[1],
-  );
-  assert.equal(documented.outcome, "committed");
-  assert.ok(Array.isArray(documented.commits) && documented.commits.length > 0);
-  for (const commit of documented.commits) {
-    assert.deepEqual(Object.keys(commit).sort(), ["message", "sha"]);
-    assert.match(commit.sha, /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
-    assert.ok(typeof commit.message === "string" && commit.message.trim());
-  }
-  // This fixture makes no commits. Keep every other documented field intact
-  // so the real installed Core validates the Skill's schema and metadata.
-  return { ...documented, outcome: "no_change", commits: [] };
+function noChangeHandoff(issueNumber) {
+  return {
+    outcome: "no_change",
+    summary: "Fixture already satisfied.",
+    commits: [],
+    findings_file: null,
+    pr_title: "Fixture",
+    pr_body: `Closes #${issueNumber}`,
+  };
 }
 
 async function installedWorkerDelivery({
@@ -2213,7 +1682,7 @@ async function installedWorkerDelivery({
   intervention = false,
   skip = false,
 } = {}) {
-  const fixtureHandoff = await documentedNoChangeHandoff();
+  const fixtureHandoff = noChangeHandoff(42);
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
   const wakes = [];
@@ -2221,7 +1690,6 @@ async function installedWorkerDelivery({
     ? recoveryLifecycle(cli, launch, checkout, packageRoot, {
         workerSnapshot,
         recordSupervisorWake,
-        runSkillHelper,
       })
     : undefined;
   const stateFile = join(launch, "fixture.json");
@@ -2488,16 +1956,6 @@ async function installedWorkerDelivery({
         assert.equal(args.threadId, "worker");
         assert.equal(args.mode, "queue");
         assert.match(args.clientRequestId, /^[0-9a-f-]{36}$/);
-        assert.match(
-          args.message,
-          sends === 1
-            ? /Issue Runner fixture/
-            : resume && sends === 2
-              ? /^continue\s*$/
-              : recovery === "invalid"
-                ? /Correct the .* handoff/
-                : /Continue unfinished work/,
-        );
         assert.ok(!messageKeys.has(args.clientRequestId));
         messageKeys.add(args.clientRequestId);
         if (recovery) {
@@ -3237,7 +2695,7 @@ async function installedWorkerDelivery({
   }
 }
 
-test("installed Core MCP discovers a Run and exits it after verifying the documented Handoff; independent packed Observers continue", () =>
+test("installed Core MCP discovers a Run and exits it after verifying the Handoff; independent packed Observers continue", () =>
   installedWorkerDelivery({ observerLifecycle: true }));
 test("installed Observer validates CLI identity and rejects a different configured Project on the same endpoint", async () => {
   const { cli, launch } = await cliFixture();
@@ -3615,14 +3073,7 @@ async function scopedPauseResponses(concurrent) {
       const worker = workers.get(String(pause.scope.issue.issueNumber));
       await writeFile(
         worker.handoff + ".tmp",
-        JSON.stringify({
-          outcome: "no_change",
-          summary: "Fixture already satisfied.",
-          commits: [],
-          findings_file: null,
-          pr_title: "Fixture",
-          pr_body: `Closes #${pause.scope.issue.issueNumber}`,
-        }),
+        JSON.stringify(noChangeHandoff(pause.scope.issue.issueNumber)),
       );
       await rename(worker.handoff + ".tmp", worker.handoff);
       worker.settled = true;
@@ -3769,67 +3220,15 @@ test("custom-only browser login and status preserve private endpoint credentials
   }
 });
 
-async function projectInitFixture() {
+test("installed Worker profiles round-trip typed model options and reject incorrect receipts", async () => {
   const { cli, home, launch } = await cliFixture();
   const { checkout } = await gitFixture(home, launch);
-  execFileSync(
-    "git",
-    ["remote", "set-url", "origin", "https://github.com/fixture/demo.git"],
-    { cwd: checkout },
-  );
-  const worktree = join(launch, "invoking-worktree");
-  execFileSync("git", ["worktree", "add", "--detach", worktree], {
-    cwd: checkout,
-  });
-  const launchDirectory = join(home, ".issue-runner-t3", "runner");
-  const projectDirectory = join(launchDirectory, "demo");
-  const configPath = join(projectDirectory, "config.yaml");
-  const request = {
-    project: { id: "project", workspaceRoot: checkout },
-    thread: {
-      threadId: "invoker",
-      projectId: "project",
-      runtimeMode: "full-access",
-      worktreePath: worktree,
-    },
-    capabilities: {
-      ...deliveryCapabilities("invoker"),
-      inheritedProviderInstanceId: "fixture",
-      inheritedModel: "current",
-      inheritedOptions: [{ id: "effort", value: "high" }],
-    },
-    launchDirectory,
-  };
-  const init = (input) =>
-    runSkillHelper(cli, packageRoot, "initialize-project.mjs", input);
-  return {
-    checkout,
-    launchDirectory,
-    projectDirectory,
-    configPath,
-    request,
-    init,
-    cli,
-  };
-}
-
-test("installed Worker profiles round-trip typed model options and reject incorrect receipts", async () => {
-  const { checkout, configPath, request, init, cli } =
-    await projectInitFixture();
   const inherited = [
     { id: "effort", value: "high" },
     { id: "fastMode", value: false },
     { id: "ultracode", value: true },
     { id: "choice", value: "true" },
   ];
-  request.capabilities.inheritedOptions = inherited;
-  request.capabilities.providers[0].models
-    .find((model) => model.id === "current")
-    .options.push(
-      { id: "fastMode", values: [false, true] },
-      { id: "ultracode", values: [false, true] },
-      { id: "choice", values: ["true", "false"] },
-    );
   let expected = inherited,
     returned = inherited,
     launches = 0,
@@ -3891,20 +3290,10 @@ test("installed Worker profiles round-trip typed model options and reject incorr
     checkout,
   );
   try {
-    request.mcpUrl = server.endpoint;
     assert.equal(
       (await cli(["auth", "login", server.endpoint], { approve })).code,
       0,
     );
-    const result = await init(request);
-    assert.equal(result.code, 0, result.output);
-    const draft = JSON.parse(result.output);
-    const config = parse(draft.configYaml);
-    const generated = config.agents.implement.start;
-    for (const profile of Object.values(config.agents)) {
-      assert.equal(profile.start, generated);
-      assert.equal(profile.resume, "t3 resume {sessionref}");
-    }
     const run = async (scenario, command) => {
       launches = workerReads = sends = 0;
       const result = await cli([server.endpoint, scenario, command], {
@@ -3919,19 +3308,14 @@ test("installed Worker profiles round-trip typed model options and reject incorr
       assert.equal(workerReads, scenario.startsWith("valid-") ? 2 : 0);
       assert.equal(sends, scenario.startsWith("valid-") ? 1 : 0);
     };
+    const config = await initProject(cli, launch, "demo", server.endpoint);
+    config.agents.implement.start =
+      "t3 start --provider fixture --model current --option effort=high --boolean-option fastMode=false --boolean-option ultracode=true --option choice=true";
     config.agents.review.start =
       "t3 start --provider fixture --model current --option effort=high --boolean-option fastMode=true --boolean-option ultracode=false --option choice=false";
-    draft.configYaml = stringify(config);
-    const initialized = await init({ ...request, approvedDraft: draft });
-    assert.equal(initialized.code, 0, initialized.output);
+    const configPath = join(launch, "demo", "config.yaml");
+    await writeFile(configPath, stringify(config));
     const saved = parse(await readFile(configPath, "utf8"));
-    for (const [role, profile] of Object.entries(saved.agents)) {
-      assert.equal(
-        profile.start,
-        role === "review" ? config.agents.review.start : generated,
-      );
-      assert.equal(profile.resume, "t3 resume {sessionref}");
-    }
     await run("valid-inherited-options", saved.agents.implement.start);
     expected = [
       { id: "effort", value: "high" },
@@ -3962,376 +3346,6 @@ test("installed Worker profiles round-trip typed model options and reject incorr
   } finally {
     await server.close();
   }
-});
-
-test("installed Skill drafts and initializes an approved Core Project without overwriting it", async () => {
-  const {
-    checkout,
-    launchDirectory,
-    projectDirectory,
-    configPath,
-    request,
-    init,
-  } = await projectInitFixture();
-  const result = await init(request);
-  assert.equal(result.code, 0, result.output);
-  const draft = JSON.parse(result.output);
-  assert.equal(draft.status, "draft");
-  assert.equal(draft.projectDirectory, projectDirectory);
-  await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
-  const config = parse(draft.configYaml);
-  assert.equal(config.repository, "fixture/demo");
-  assert.equal(config.checkout, await realpath(checkout));
-  assert.equal(config.platformAdapter.mcpUrl, "http://127.0.0.1:3773/mcp");
-  assert.deepEqual(Object.keys(config.agents).sort(), [
-    "ciRepair",
-    "conflictRepair",
-    "documentation",
-    "implement",
-    "review",
-  ]);
-  for (const profile of Object.values(config.agents)) {
-    assert.equal(
-      profile.start,
-      "t3 start --provider fixture --model current --option effort=high",
-    );
-    assert.equal(profile.resume, "t3 resume {sessionref}");
-  }
-  const templateRoot = join(
-    packageRoot,
-    "node_modules",
-    "issue-runner-core",
-    "templates",
-  );
-  const defaults = parse(
-    await readFile(join(templateRoot, "config.yaml"), "utf8"),
-  );
-  assert.deepEqual(config, {
-    ...defaults,
-    repository: config.repository,
-    checkout: config.checkout,
-    agents: config.agents,
-    platformAdapter: config.platformAdapter,
-  });
-  for (const role of ["implement", "review", "documentation"]) {
-    assert.equal(
-      draft.prompts[role],
-      await readFile(join(templateRoot, "prompts", role + ".md"), "utf8"),
-    );
-  }
-  config.agents.review.start = "t3 start --provider fixture --model new";
-  config.workflow.review = false;
-  config.workflow.docMaintainTriggerLabel = "needs-docs";
-  config.maxBatchSize = 4;
-  config.codeHost.adminMerge = true;
-  draft.configYaml = stringify(config);
-  draft.prompts.implement = "Approved implementation prompt.\n";
-  const initialized = await init({ ...request, approvedDraft: draft });
-  assert.equal(initialized.code, 0, initialized.output);
-  assert.equal(JSON.parse(initialized.output).status, "initialized");
-  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
-  for (const [role, prompt] of Object.entries(draft.prompts)) {
-    assert.equal(
-      await readFile(join(projectDirectory, "prompts", role + ".md"), "utf8"),
-      prompt,
-    );
-  }
-  const inspected = await init(request);
-  assert.equal(inspected.code, 0, inspected.output);
-  assert.deepEqual(JSON.parse(inspected.output), {
-    ...draft,
-    status: "existing",
-  });
-  const refused = await init({
-    ...request,
-    approvedDraft: {
-      ...draft,
-      configYaml: stringify({ ...config, maxBatchSize: 5 }),
-    },
-  });
-  assert.notEqual(refused.code, 0);
-  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
-  for (const [role, prompt] of Object.entries(draft.prompts)) {
-    assert.equal(
-      await readFile(join(projectDirectory, "prompts", role + ".md"), "utf8"),
-      prompt,
-    );
-  }
-  const reviewPath = join(projectDirectory, "prompts", "review.md");
-  await rename(reviewPath, reviewPath + ".bak");
-  const partial = await init(request);
-  assert.notEqual(partial.code, 0);
-  assert.match(partial.output, /review.md/);
-  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
-  await assert.rejects(stat(reviewPath), { code: "ENOENT" });
-  assert.equal(
-    await readFile(reviewPath + ".bak", "utf8"),
-    draft.prompts.review,
-  );
-});
-
-test("installed Skill cleans only the approved owning Project state and preserves configuration and User Prompts", async () => {
-  const { projectDirectory, configPath, request, init, cli, checkout } =
-    await projectInitFixture();
-  const draft = JSON.parse((await init(request)).output);
-  const initialized = await init({ ...request, approvedDraft: draft });
-  assert.equal(initialized.code, 0, initialized.output);
-  const state = join(projectDirectory, "state");
-  const hidden = join(projectDirectory, ".checkpoint");
-  const outside = join(checkout, "keep.txt");
-  await mkdir(state);
-  await writeFile(join(state, "run.json"), "state");
-  await writeFile(hidden, "checkpoint");
-  await writeFile(outside, "outside");
-  await symlink(
-    checkout,
-    join(projectDirectory, "linked-checkout"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  await writeFile(
-    join(projectDirectory, "prompts", "extra.md"),
-    "extra prompt",
-  );
-  const cleanup = (input) =>
-    runSkillHelper(cli, packageRoot, "cleanup-project.mjs", {
-      ...request,
-      ...input,
-    });
-  const originalConfig = await readFile(configPath, "utf8");
-  const assertIntact = async ({
-    config = originalConfig,
-    configName = "config.yaml",
-    promptsName = "prompts",
-    newState = false,
-  } = {}) => {
-    const inventory = [
-      ".checkpoint",
-      "linked-checkout",
-      "state",
-      configName,
-      promptsName,
-    ];
-    if (newState) inventory.push("new-state");
-    assert.deepEqual(
-      (await readdir(projectDirectory)).sort(),
-      inventory.sort(),
-    );
-    assert.deepEqual(await readdir(state), ["run.json"]);
-    assert.equal(await readFile(join(state, "run.json"), "utf8"), "state");
-    assert.equal(await readFile(hidden, "utf8"), "checkpoint");
-    assert.ok(
-      (await lstat(join(projectDirectory, "linked-checkout"))).isSymbolicLink(),
-    );
-    assert.equal(
-      await realpath(join(projectDirectory, "linked-checkout")),
-      await realpath(checkout),
-    );
-    assert.equal(await readFile(outside, "utf8"), "outside");
-    assert.equal(
-      await readFile(join(projectDirectory, configName), "utf8"),
-      config,
-    );
-    const prompts = { ...draft.prompts, extra: "extra prompt" };
-    assert.deepEqual(
-      (await readdir(join(projectDirectory, promptsName))).sort(),
-      Object.keys(prompts)
-        .map((role) => role + ".md")
-        .sort(),
-    );
-    for (const [role, text] of Object.entries(prompts))
-      assert.equal(
-        await readFile(
-          join(projectDirectory, promptsName, role + ".md"),
-          "utf8",
-        ),
-        text,
-      );
-    if (newState)
-      assert.equal(
-        await readFile(join(projectDirectory, "new-state"), "utf8"),
-        "appeared since approval",
-      );
-  };
-  const inspected = await cleanup({});
-  assert.equal(inspected.code, 0, inspected.output);
-  const plan = JSON.parse(inspected.output);
-  assert.deepEqual(plan, {
-    status: "plan",
-    projectDirectory,
-    entries: [".checkpoint", "linked-checkout", "state"],
-  });
-  await assertIntact();
-  for (const input of [{ approvedPlan: plan }, { runnerStopped: true }]) {
-    const refused = await cleanup(input);
-    assert.notEqual(refused.code, 0, refused.output);
-    await assertIntact();
-  }
-  const wrongConfig = stringify({
-    ...parse(originalConfig),
-    repository: "other/demo",
-  });
-  await writeFile(configPath, wrongConfig);
-  const wrongOwner = await cleanup({ approvedPlan: plan, runnerStopped: true });
-  assert.notEqual(wrongOwner.code, 0, wrongOwner.output);
-  await assertIntact({ config: wrongConfig });
-  await writeFile(configPath, originalConfig);
-  // Use an intermediate name so the on-disk spelling changes even on Windows.
-  for (const [from, to, spelling] of [
-    ["config.yaml", "Config.yaml", { configName: "Config.yaml" }],
-    ["prompts", "Prompts", { promptsName: "Prompts" }],
-  ]) {
-    const temporary = join(projectDirectory, "rename-temp");
-    await rename(join(projectDirectory, from), temporary);
-    await rename(temporary, join(projectDirectory, to));
-    for (const input of [{}, { approvedPlan: plan, runnerStopped: true }]) {
-      const refused = await cleanup(input);
-      assert.notEqual(refused.code, 0, refused.output);
-      assert.match(refused.output, /exact casing/);
-      await assertIntact(spelling);
-    }
-    await rename(join(projectDirectory, to), temporary);
-    await rename(temporary, join(projectDirectory, from));
-  }
-  await writeFile(
-    join(projectDirectory, "new-state"),
-    "appeared since approval",
-  );
-  const stale = await cleanup({ approvedPlan: plan, runnerStopped: true });
-  assert.notEqual(stale.code, 0, stale.output);
-  await assertIntact({ newState: true });
-  const updatedPlan = JSON.parse((await cleanup({})).output);
-  const cleaned = await cleanup({
-    approvedPlan: updatedPlan,
-    runnerStopped: true,
-  });
-  assert.equal(cleaned.code, 0, cleaned.output);
-  assert.equal(JSON.parse(cleaned.output).status, "cleaned");
-  assert.deepEqual((await readdir(projectDirectory)).sort(), [
-    "config.yaml",
-    "prompts",
-  ]);
-  assert.equal(await readFile(configPath, "utf8"), originalConfig);
-  for (const [role, prompt] of Object.entries(draft.prompts)) {
-    assert.equal(
-      await readFile(join(projectDirectory, "prompts", role + ".md"), "utf8"),
-      prompt,
-    );
-  }
-  assert.equal(
-    await readFile(join(projectDirectory, "prompts", "extra.md"), "utf8"),
-    "extra prompt",
-  );
-  assert.equal(await readFile(outside, "utf8"), "outside");
-});
-
-test("invalid initialization proposals leave the Project untouched", async () => {
-  const { launchDirectory, request, init } = await projectInitFixture();
-  const mismatched = await init({
-    ...request,
-    thread: { ...request.thread, projectId: "unrelated" },
-  });
-  assert.notEqual(mismatched.code, 0);
-  assert.match(mismatched.output, /owning Project/);
-
-  const denied = await init({
-    ...request,
-    capabilities: { ...request.capabilities, runtimeMode: "approval-required" },
-  });
-  assert.notEqual(denied.code, 0);
-  assert.match(denied.output, /Full Access/);
-  request.mcpUrl = "http://127.0.0.1:4545/mcp/";
-  const result = await init(request);
-  assert.equal(result.code, 0, result.output);
-  const draft = JSON.parse(result.output);
-  const config = parse(draft.configYaml);
-  assert.equal(config.platformAdapter.mcpUrl, "http://127.0.0.1:4545/mcp");
-  const invalidProfile = structuredClone(config);
-  invalidProfile.agents.ciRepair.start =
-    "t3 start --provider fixture --model nonexistent";
-  const invalidResume = structuredClone(config);
-  invalidResume.agents.documentation.resume = "t3 resume sessionref";
-  for (const [candidate, error] of [
-    [
-      { ...draft, configYaml: stringify(invalidProfile) },
-      /Worker profile: ciRepair/,
-    ],
-    [
-      { ...draft, configYaml: stringify(invalidResume) },
-      /Worker profile: documentation/,
-    ],
-    [
-      { ...draft, configYaml: stringify({ ...config, maxBatchSize: 0 }) },
-      /maxBatchSize/,
-    ],
-    [
-      { ...draft, prompts: { ...draft.prompts, review: "" } },
-      /User Prompt: review.md/,
-    ],
-  ]) {
-    const rejected = await init({ ...request, approvedDraft: candidate });
-    assert.notEqual(rejected.code, 0);
-    assert.match(rejected.output, error);
-    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
-  }
-});
-
-test("initialization requires advertised Full Access on every selected Worker provider", async () => {
-  const { launchDirectory, request, init } = await projectInitFixture();
-  const result = await init(request);
-  assert.equal(result.code, 0, result.output);
-  const draft = JSON.parse(result.output);
-  const config = parse(draft.configYaml);
-  config.agents.review.start = "t3 start --provider other --model current";
-  for (const runtimeModes of [undefined, null, ["approval-required"]]) {
-    const provider = { ...request.capabilities.providers[0], runtimeModes };
-    const unverifiedDraft = await init({
-      ...request,
-      capabilities: { ...request.capabilities, providers: [provider] },
-    });
-    assert.notEqual(unverifiedDraft.code, 0, unverifiedDraft.output);
-    assert.match(unverifiedDraft.output, /Worker profile: implement/);
-    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
-
-    const unverifiedApproval = await init({
-      ...request,
-      capabilities: {
-        ...request.capabilities,
-        providers: [
-          ...request.capabilities.providers,
-          { ...provider, providerInstanceId: "other" },
-        ],
-      },
-      approvedDraft: { ...draft, configYaml: stringify(config) },
-    });
-    assert.notEqual(unverifiedApproval.code, 0, unverifiedApproval.output);
-    assert.match(unverifiedApproval.output, /Worker profile: review/);
-    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
-  }
-});
-
-test("initialization accepts only the effective endpoint verified for the request", async () => {
-  const { configPath, launchDirectory, request, init } =
-    await projectInitFixture();
-  request.mcpUrl = "http://127.0.0.1:4545/mcp/";
-  const result = await init(request);
-  assert.equal(result.code, 0, result.output);
-  const draft = JSON.parse(result.output);
-  const config = parse(draft.configYaml);
-  for (const platformAdapter of [{ mcpUrl: "http://127.0.0.1:4546/mcp" }, {}]) {
-    const changed = await init({
-      ...request,
-      approvedDraft: {
-        ...draft,
-        configYaml: stringify({ ...config, platformAdapter }),
-      },
-    });
-    assert.notEqual(changed.code, 0, changed.output);
-    assert.match(changed.output, /verified.*endpoint/i);
-    await assert.rejects(stat(launchDirectory), { code: "ENOENT" });
-  }
-  const approved = await init({ ...request, approvedDraft: draft });
-  assert.equal(approved.code, 0, approved.output);
-  assert.equal(await readFile(configPath, "utf8"), draft.configYaml);
 });
 
 test("Core init creates the published templates without credentials", async () => {

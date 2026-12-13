@@ -493,7 +493,9 @@ for (const missing of [
   "dist/observer.js",
   "dist/native-thread.js",
   "dist/model-selection.js",
-  "skills/issue-runner-t3/references/recovery-wake.md",
+  "templates/supervisor-wake.md",
+  "templates/worker-intervention.md",
+  "templates/recovery-wake.md",
   "skills/issue-runner-t3/SKILL.md",
   "skills/issue-runner-t3/scripts/launch-terminal.mjs",
 ]) {

@@ -786,17 +786,11 @@ async function createSupervisorNotifications(
   launcherId: string,
 ) {
   const coreTemplate = await readFile(
-    new URL(
-      "../skills/issue-runner-t3/references/supervisor-wake.md",
-      import.meta.url,
-    ),
+    new URL("../templates/supervisor-wake.md", import.meta.url),
     "utf8",
   );
   const interventionTemplate = await readFile(
-    new URL(
-      "../skills/issue-runner-t3/references/worker-intervention.md",
-      import.meta.url,
-    ),
+    new URL("../templates/worker-intervention.md", import.meta.url),
     "utf8",
   );
   let runId: string | undefined;

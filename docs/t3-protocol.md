@@ -33,12 +33,15 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | Interface | Parameters used | Purpose |
 | --- | --- | --- |
 | `t3 thread show` | Current thread ID | Verify local thread |
-| `t3 auth session issue` | `terminal:operate` (plus `terminal:read` for Observer operations), TTL 5m | Terminal session credential |
+| `t3 auth session issue` | `terminal:read` for `--read`, `terminal:operate` for Runner launch, both for Observer operations, TTL 5m | Terminal session credential |
 | `POST /api/auth/websocket-ticket/rpc` | Bearer credential | WebSocket ticket |
 | `terminal.open` | `threadId`, new `terminalId`, `cwd`, `stopOnSettle: false` | Open Runner or Observer Terminal |
 | `terminal.write` | `threadId`, `terminalId`, command plus Enter or Ctrl-C | Start or interrupt the exact command |
-| `subscribeTerminalMetadata` | Empty payload; initial correlated stream snapshot | Check the exact Observer Terminal and subprocess without opening it |
+| `subscribeTerminalMetadata` | Empty payload, initial correlated stream snapshot | Check the exact Terminal and subprocess without opening it |
+| `terminal.observe` | `threadId`, `terminalId`, `maxHistoryBytes: 16384` | Read a single snapshot of recent Terminal output |
 | `terminal.close` | `threadId`, exact `terminalId`, `deleteHistory: false` | Close an inactive Observer Terminal |
+
+The Terminal helper returns a Terminal ID after submitting the command. Use `--read <terminalId>` with the same Thread, Launch Directory and project key to get JSON with recent `history`, `hasRunningSubprocess` and an optional `error`. Subprocess activity alone cannot confirm Runner initialization or successful delivery.
 
 The installed Terminal helper uses a stable Observer Terminal ID derived from the Recovery Thread. It refuses to open a second Terminal for the same Recovery Thread in the Supervisor. The Observer checks its containing Thread against the expected Supervisor ID before querying native state. For shutdown, the helper checks subprocess inactivity before closing and reconciles the exact Terminal against a fresh metadata snapshot. Missing or uncertain prior state does not prove termination.
 
@@ -72,14 +75,14 @@ sequenceDiagram
     participant P as Supervisor
     S->>T: orchestrator_capabilities, t3_thread_read, t3_project_read
     T-->>S: Owning Project and workspace root
-    Note over S: Verify selection and prepare effective config
-    S->>T: t3_thread_launch (root, role and task context)
+    Note over S: Update issueList as needed and choose the CLI selector
+    S->>T: t3_thread_launch (root, full Supervisor instructions, role directory, task details and command)
     T-->>S: Supervisor Thread receipt
     T->>P: Initial Native Turn
     P->>T: Open dedicated integrated Terminal (stopOnSettle: false)
     P->>T: Verify Terminal identity and start Runner
-    Note over P,T: Observe exact Terminal for five seconds
-    Note over P,T: End Turn; Runner stays alive
+    P->>T: Read Terminal metadata and output by Thread and Terminal ID
+    Note over P,T: After 10 seconds without CLI errors, stop waiting and leave Runner running
 ```
 
 ### Create a task thread and submit an Assignment
@@ -208,4 +211,4 @@ sequenceDiagram
 
 Poll every five seconds; retry failed queries after ten seconds. A settlement requires a terminal Native Turn, empty queue, no pending requests or known background work, and a confirming Thread read. The pending-request list returns user question IDs, not approval requests. Associate a Native Turn only when the activity item explicitly identifies both the request and run.
 
-Wakes contain the Recovery Thread ID, native link (or `null` when unavailable), observed status, and exact run or request ID. A null link instructs the Supervisor to read the Thread by ID. Deduplicate per Observer by notification kind and run or request ID. The existing bounded notification retry uses the same request key; a receipt acknowledges submission only. Log confirmed disappearance or archival in the Observer Terminal without sending a wake or changing Thread history.
+Wakes contain the Recovery Thread ID, native link (or `null` when unavailable), observed status, and exact run or request ID. The Supervisor reads the Recovery Thread by ID and decides the next step. Deduplicate per Observer by notification kind and run or request ID. The existing bounded notification retry uses the same request key. A receipt acknowledges submission only. Log confirmed disappearance or archival in the Observer Terminal without sending a wake or changing Thread history.

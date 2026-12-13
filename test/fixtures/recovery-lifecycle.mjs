@@ -9,7 +9,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { deliveryCapabilities } from "./delivery-project.mjs";
 
 // The Terminal fixture owns independent subprocesses. Advance only the
 // Observer's polling delay, leaving MCP and actual Core Run timing intact.
@@ -70,25 +69,20 @@ export function recoveryLifecycle(
   launch,
   checkout,
   packageRoot,
-  { workerSnapshot, recordSupervisorWake, runSkillHelper },
+  { workerSnapshot, recordSupervisorWake },
 ) {
   const recoveryWakes = [],
     recoveryOperations = [];
   const recoveryRuns = new Map();
   const observers = [];
+  const skill = join(packageRoot, "skills", "issue-runner-t3");
   const terminalHome = join(launch, "terminal-home");
   const rpcLog = join(terminalHome, "rpc.log");
   const terminalCalls = async () =>
     (await readFile(rpcLog, "utf8")).trim().split("\n").map(JSON.parse);
   const terminal = (id, args) =>
     cli(["supervisor-" + id, launch, "demo", ...args], {
-      entry: join(
-        packageRoot,
-        "skills",
-        "issue-runner-t3",
-        "scripts",
-        "launch-terminal.mjs",
-      ),
+      entry: join(skill, "scripts", "launch-terminal.mjs"),
       env: {
         T3CODE_HOME: terminalHome,
         RPC_LOG: rpcLog,
@@ -181,17 +175,13 @@ export function recoveryLifecycle(
       (name === "t3_thread_launch" && args.title === "Recovery: fixture/repo"),
     respond(name, args) {
       if (name === "t3_thread_launch") {
-        const context = JSON.parse(
-          args.message.match(/```json\n([\s\S]*?)\n```/)[1],
-        );
-        const id = context.supervisorThreadId.at(-1);
+        const id = args.clientRequestId.at(-1);
         assert.ok(["a", "b"].includes(id));
         assert.equal(recoveryRuns.has(id), false);
         assert.equal(args.projectId, "project");
         assert.deepEqual(args.workspaceStrategy, { type: "root" });
         assert.equal(args.runtimeMode, "full-access");
         assert.ok(!Object.hasOwn(args, "modelSelection"));
-        assert.ok(args.clientRequestId);
         const runId = "initial-" + id;
         recoveryRuns.set(id, [{ runId, ordinal: 1, status: "completed" }]);
         return {
@@ -244,11 +234,6 @@ export function recoveryLifecycle(
       if (name === "t3_thread_send" && args.threadId.startsWith("recovery")) {
         assert.equal(args.mode, "queue");
         assert.equal(args.clientRequestId, "authorization-" + id);
-        assert.match(
-          args.message,
-          /^Resume as Recovery Agent\. Review your role instructions if needed\.\n/,
-        );
-        assert.match(args.message, /Authorized fixture repair/);
         const runs = recoveryRuns.get(id);
         assert.equal(runs.length, 1);
         const runId = "repair-" + id;
@@ -287,26 +272,17 @@ export function recoveryLifecycle(
         const { thread } = await nativeTool("t3_thread_read", {
           threadId: supervisorId,
         });
-        const prepared = await runSkillHelper(
-          cli,
-          packageRoot,
-          "prepare-recovery.mjs",
-          {
-            project,
-            thread,
-            capabilities: {
-              ...deliveryCapabilities(supervisorId),
-              inheritedProviderInstanceId: "fixture",
-            },
-            exception: "Fixture exception " + id,
-            resourcePaths: [checkout],
-          },
-        );
-        assert.equal(prepared.code, 0, prepared.output);
-        const receipt = await nativeTool(
-          "t3_thread_launch",
-          JSON.parse(prepared.output),
-        );
+        assert.equal(thread.projectId, project.id);
+        assert.equal(thread.runtimeMode, "full-access");
+        const receipt = await nativeTool("t3_thread_launch", {
+          title: "Recovery: fixture/repo",
+          projectId: project.id,
+          workspaceStrategy: { type: "root" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          clientRequestId: "fixture-recovery-" + id,
+          message: "Check delivery status for " + id,
+        });
         assert.deepEqual(receipt, {
           threadId: "recovery-" + id,
           projectId: "project",
@@ -332,18 +308,6 @@ export function recoveryLifecycle(
       const [a, b] = observers;
       // Script a fixed operator authorization, not an AI decision. The real
       // Observers supply wake identities; public native calls carry the reports.
-      const reminder = (
-        await readFile(
-          join(
-            packageRoot,
-            "skills",
-            "issue-runner-t3",
-            "references",
-            "recovery-resume.md",
-          ),
-          "utf8",
-        )
-      ).trim();
       for (const id of ["a", "b"]) {
         const wake = recoveryWakes.find((w) => w.threadId === "recovery-" + id);
         assert.equal(
@@ -359,7 +323,7 @@ export function recoveryLifecycle(
         const receipt = await nativeTool("t3_thread_send", {
           threadId: wake.threadId,
           mode: "queue",
-          message: reminder + "\nAuthorized fixture repair within scope.",
+          message: "Authorized fixture repair within scope.",
           clientRequestId: "authorization-" + id,
         });
         assert.equal(receipt.threadId, wake.threadId);

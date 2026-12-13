@@ -4,6 +4,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { stripVTControlCharacters } from "node:util";
 
 const positiveIssue = (value) =>
   /^[1-9]\d*$/.test(value ?? "") && Number.isSafeInteger(Number(value));
@@ -86,8 +87,7 @@ async function rpc(socket, id, tag, payload) {
   return exit.value;
 }
 
-// The metadata subscription is read-only and never opens or restarts a PTY.
-async function terminalStatus(socket, identity) {
+async function readSnapshot(socket, tag, payload) {
   const id = randomUUID();
   const snapshot = await waitFor(
     socket,
@@ -95,23 +95,25 @@ async function terminalStatus(socket, identity) {
     (event) => {
       const message = JSON.parse(event.data);
       if (message.requestId !== id) return;
-      if (message._tag === "Exit")
-        throw new Error("Terminal metadata unavailable.");
+      if (message._tag === "Exit") return null;
       if (message._tag === "Chunk")
-        return message.values?.find((value) => value?.type === "snapshot");
+        return message.values?.find(
+          (value) => value?.type === "snapshot" || value?.type === "closed",
+        );
     },
     () =>
       socket.send(
-        JSON.stringify({
-          _tag: "Request",
-          id,
-          tag: "subscribeTerminalMetadata",
-          payload: {},
-          headers: [],
-        }),
+        JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }),
       ),
   );
   socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+  if (snapshot?.type !== "snapshot")
+    throw new Error(`${tag} did not return a Terminal snapshot.`);
+  return snapshot;
+}
+
+async function terminalMetadata(socket, identity) {
+  const snapshot = await readSnapshot(socket, "subscribeTerminalMetadata", {});
   if (
     !Array.isArray(snapshot.terminals) ||
     !snapshot.terminals.every(
@@ -128,15 +130,24 @@ async function terminalStatus(socket, identity) {
       terminal.threadId === identity.threadId &&
       terminal.terminalId === identity.terminalId,
   );
-  if (!matches.length) return { ...identity, status: "absent" };
+  if (!matches.length) return;
   const [terminal] = matches;
   if (
     matches.length !== 1 ||
+    typeof terminal.hasRunningSubprocess !== "boolean"
+  )
+    throw new Error("Invalid Terminal metadata.");
+  return terminal;
+}
+
+async function observerStatus(socket, identity) {
+  const terminal = await terminalMetadata(socket, identity);
+  if (!terminal) return { ...identity, status: "absent" };
+  if (
     !["starting", "running", "exited", "error"].includes(terminal.status) ||
-    typeof terminal.hasRunningSubprocess !== "boolean" ||
     (terminal.hasRunningSubprocess && terminal.status !== "running")
   )
-    throw new Error("Invalid Observer Terminal status.");
+    throw new Error("Invalid Terminal status.");
   return {
     ...identity,
     status: terminal.status,
@@ -144,8 +155,31 @@ async function terminalStatus(socket, identity) {
   };
 }
 
+async function readTerminal(socket, identity) {
+  const terminal = await terminalMetadata(socket, identity);
+  if (!terminal)
+    throw new Error("Terminal not found in this Thread. Exit is unconfirmed.");
+  const { snapshot } = await readSnapshot(socket, "terminal.observe", {
+    ...identity,
+    maxHistoryBytes: 16384,
+  });
+  if (
+    snapshot?.threadId !== identity.threadId ||
+    snapshot.terminalId !== identity.terminalId ||
+    typeof snapshot.history !== "string"
+  )
+    throw new Error("Invalid or inconsistent Terminal snapshot.");
+  console.log(
+    JSON.stringify({
+      history: stripVTControlCharacters(snapshot.history),
+      hasRunningSubprocess: terminal.hasRunningSubprocess,
+      error: snapshot.error,
+    }),
+  );
+}
+
 async function stopObserver(socket, identity) {
-  let status = await terminalStatus(socket, identity);
+  let status = await observerStatus(socket, identity);
   if (status.status === "absent" || status.status === "starting")
     throw new Error(
       "Observer termination is unconfirmed. Reconcile the exact Terminal before restarting.",
@@ -158,7 +192,7 @@ async function stopObserver(socket, identity) {
     const deadline = Date.now() + 10_000;
     do {
       await delay(250);
-      status = await terminalStatus(socket, identity);
+      status = await observerStatus(socket, identity);
     } while (status.hasRunningSubprocess && Date.now() < deadline);
     if (
       status.status === "absent" ||
@@ -173,13 +207,18 @@ async function stopObserver(socket, identity) {
     ...identity,
     deleteHistory: false,
   });
-  if ((await terminalStatus(socket, identity)).status !== "absent")
+  if (await terminalMetadata(socket, identity))
     throw new Error("Observer Terminal closure is unconfirmed.");
   console.log(JSON.stringify({ ...identity, status: "closed" }));
 }
 
 function terminalOperation(threadId, projectKey, selector) {
   const [action, target, runId, ...extra] = selector;
+  if (action === "--read") {
+    if (selector.length !== 2 || !safeId(target))
+      throw new Error("Supply the exact Terminal ID.");
+    return { action, terminalId: target };
+  }
   if (action === "--observe") {
     if (
       !safeId(target) ||
@@ -212,8 +251,9 @@ function terminalOperation(threadId, projectKey, selector) {
 
 async function operateTerminal(socket, identity, { action, command, cwd }) {
   const { threadId, terminalId } = identity;
+  if (action === "--read") return readTerminal(socket, identity);
   if (action === "--observer-status") {
-    console.log(JSON.stringify(await terminalStatus(socket, identity)));
+    console.log(JSON.stringify(await observerStatus(socket, identity)));
     return;
   }
   if (action === "--stop-observer") {
@@ -222,7 +262,7 @@ async function operateTerminal(socket, identity, { action, command, cwd }) {
   }
   if (action === "--observe") {
     console.log(`Observer Terminal ${terminalId}`);
-    if ((await terminalStatus(socket, identity)).status !== "absent")
+    if (await terminalMetadata(socket, identity))
       throw new Error(
         "Observer Terminal already exists. Reconcile it before restarting.",
       );
@@ -261,7 +301,7 @@ async function main() {
     process.argv.slice(2);
   if (!safeId(threadId) || !launchDirectory || !isAbsolute(launchDirectory)) {
     throw new Error(
-      "Usage: launch-terminal.mjs <threadId> <launchDirectory> <projectKey> <selector | --observe threadId runId | --observer-status terminalId | --stop-observer terminalId>",
+      "Usage: launch-terminal.mjs <threadId> <launchDirectory> <projectKey> <selector | --read terminalId | --observe threadId runId | --observer-status terminalId | --stop-observer terminalId>",
     );
   }
   if (
@@ -321,8 +361,7 @@ async function main() {
       "auth",
       "session",
       "issue",
-      "--scope",
-      "terminal:operate",
+      ...(action === "--read" ? [] : ["--scope", "terminal:operate"]),
       ...(action ? ["--scope", "terminal:read"] : []),
       "--ttl",
       "5m",
