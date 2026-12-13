@@ -65,9 +65,10 @@ before(async () => {
           ...overrides,
           shell: process.platform === "win32",
         });
-  const [pack] = JSON.parse(
+  const packages = JSON.parse(
     npm(["pack", "--ignore-scripts", "--json", "--pack-destination", root]),
   );
+  const [pack] = Object.values(packages);
   assert.equal(pack.filename, `issue-runner-agent-t3-${pack.version}.tgz`);
   const installHome = await mkdtemp(join(root, "install-home-"));
   const installLaunch = await mkdtemp(join(root, "install-launch-"));
@@ -279,7 +280,7 @@ test("installed Core MCP lists Runs without a Project, Supervisor or credentials
   assert.match(invalid.output, /usage: issue-runner-t3 mcp/);
 });
 
-test("installed credential storage can save and read a private credential", async () => {
+test("installed credential storage can save, replace and read a private credential", async () => {
   const { home } = await cliFixture();
   const credentials = pathToFileURL(
     join(packageRoot, "dist", "credentials.js"),
@@ -296,6 +297,9 @@ test("installed credential storage can save and read a private credential", asyn
     const credential = { accessToken: "fixture-token", expiresAt: Date.now() + 60_000, scope: "orchestration:operate" };
     await saveCredential(endpoint, credential);
     assert.deepEqual(await requireCredential(endpoint), credential);
+    const replacement = { ...credential, accessToken: "replacement" };
+    await saveCredential(endpoint, replacement);
+    assert.deepEqual(await requireCredential(endpoint), replacement);
   `,
     ],
     {
@@ -3490,23 +3494,25 @@ test("status refuses non-private credential directories and files without repair
               encoding: "utf8",
             },
           ).trim();
-        const acl = () =>
-          ps("(Get-Acl -LiteralPath $env:TEST_CREDENTIAL_PATH).Sddl");
+        const target = `$target = [System.IO.${path === store ? "DirectoryInfo" : "FileInfo"}]::new($env:TEST_CREDENTIAL_PATH)`;
+        const acl = () => ps(`${target}; $target.GetAccessControl().Sddl`);
         const original = acl();
-        ps(`$acl = Get-Acl -LiteralPath $env:TEST_CREDENTIAL_PATH
+        ps(`${target}
+            $acl = $target.GetAccessControl('Access')
             $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
             $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Read', 'Allow'))
-            Set-Acl -LiteralPath $env:TEST_CREDENTIAL_PATH -AclObject $acl`);
+            $target.SetAccessControl($acl)`);
         const widened = acl();
         assert.notEqual(widened, original);
         const result = await status();
         assert.notEqual(result.code, 0);
         assert.match(result.output, /Cannot read private credentials/i);
         assert.equal(acl(), widened);
-        ps(`$acl = Get-Acl -LiteralPath $env:TEST_CREDENTIAL_PATH
+        ps(`${target}
+            $acl = $target.GetAccessControl('Access')
             $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
             $acl.RemoveAccessRuleSpecific([System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Read', 'Allow'))
-            Set-Acl -LiteralPath $env:TEST_CREDENTIAL_PATH -AclObject $acl`);
+            $target.SetAccessControl($acl)`);
       } else {
         const original = (await stat(path)).mode & 0o777;
         await chmod(path, widerMode);

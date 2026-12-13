@@ -6,7 +6,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 
-const positiveIssue = (value) =>
+const positiveInteger = (value) =>
   /^[1-9]\d*$/.test(value ?? "") && Number.isSafeInteger(Number(value));
 
 const safeId = (value) => /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value ?? "");
@@ -21,7 +21,7 @@ function runnerCommand(projectKey, args) {
     (selector === "--document" && number === undefined) ||
     (selector === "--issue" && number === undefined && !noMerge) ||
     ((selector === "--issue" || (selector === "--parent" && !noMerge)) &&
-      positiveIssue(number) &&
+      positiveInteger(number) &&
       rest.length === 0);
   if (!valid)
     throw new Error(
@@ -220,12 +220,13 @@ function terminalOperation(threadId, projectKey, selector) {
     return { action, terminalId: target };
   }
   if (action === "--observe") {
-    if (
-      !safeId(target) ||
-      target === threadId ||
-      !safeId(runId) ||
-      extra.length
-    )
+    const runPrefix = `run:thread:${encodeURIComponent(target)}:ordinal:`;
+    const validRunId =
+      safeId(runId) ||
+      (/^mcp:[^:]+$/.test(target) &&
+        runId?.startsWith(runPrefix) &&
+        positiveInteger(runId.slice(runPrefix.length)));
+    if (!safeId(target) || target === threadId || !validRunId || extra.length)
       throw new Error(
         "Supply exact Recovery Thread and initial Native Turn IDs.",
       );

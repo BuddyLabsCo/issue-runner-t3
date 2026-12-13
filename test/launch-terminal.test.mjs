@@ -332,6 +332,11 @@ test("Observer Terminal operations fail closed on unsafe IDs, malformed status a
   for (const args of [
     ["--observe", "current-thread", "initial"],
     ["--observe", "recovery;echo", "initial"],
+    ["--observe", "mcp%3Arecovery", "initial"],
+    ["--observe", "mcp:recovery", "run:thread:mcp%3Arecovery:ordinal:1;echo"],
+    ["--observe", "mcp:recovery", "run:thread:mcp%3Arecovery:ordinal:%PATH%"],
+    ["--observe", "mcp:recovery", "run:thread:mcp%3Aother:ordinal:1"],
+    ["--observe", "mcp:foo:bar", "run:thread:mcp%3Afoo%3Abar:ordinal:1"],
     ["--stop-observer", "term-1"],
   ]) {
     assert.notEqual(run(args).status, 0);

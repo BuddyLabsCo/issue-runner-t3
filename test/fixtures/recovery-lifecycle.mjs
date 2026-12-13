@@ -74,6 +74,11 @@ export function recoveryLifecycle(
   const recoveryWakes = [],
     recoveryOperations = [];
   const recoveryRuns = new Map();
+  const recoveryThreadIds = { a: "mcp:recovery-a", b: "mcp:recovery-b" };
+  const initialRunIds = {
+    a: "run:thread:mcp%3Arecovery-a:ordinal:1",
+    b: "run:thread:mcp%3Arecovery-b:ordinal:1",
+  };
   const observers = [];
   const skill = join(packageRoot, "skills", "issue-runner-t3");
   const terminalHome = join(launch, "terminal-home");
@@ -153,7 +158,7 @@ export function recoveryLifecycle(
     assert.equal(JSON.parse(status.output).status, "absent");
   }
   const fixtureReport = (id, runId) =>
-    runId.startsWith("initial")
+    runId === initialRunIds[id]
       ? `Investigation ${id}: recommend the authorized fixture repair.`
       : `Verification ${id}: fixture repair completed; check evidence retained.`;
   async function readReport(nativeTool, wake) {
@@ -171,7 +176,8 @@ export function recoveryLifecycle(
   }
   return {
     matches: (name, args) =>
-      /^(recovery|supervisor)-[ab]$/.test(args.threadId ?? "") ||
+      Object.values(recoveryThreadIds).includes(args.threadId) ||
+      /^supervisor-[ab]$/.test(args.threadId ?? "") ||
       (name === "t3_thread_launch" && args.title === "Recovery: fixture/repo"),
     respond(name, args) {
       if (name === "t3_thread_launch") {
@@ -182,10 +188,10 @@ export function recoveryLifecycle(
         assert.deepEqual(args.workspaceStrategy, { type: "root" });
         assert.equal(args.runtimeMode, "full-access");
         assert.ok(!Object.hasOwn(args, "modelSelection"));
-        const runId = "initial-" + id;
+        const runId = initialRunIds[id];
         recoveryRuns.set(id, [{ runId, ordinal: 1, status: "completed" }]);
         return {
-          threadId: "recovery-" + id,
+          threadId: recoveryThreadIds[id],
           projectId: "project",
           runId,
           status: "completed",
@@ -197,10 +203,9 @@ export function recoveryLifecycle(
         view: args.view,
       });
       const id = args.threadId.at(-1);
+      const isRecoveryThread = args.threadId === recoveryThreadIds[id];
       if (name === "t3_thread_read") {
-        const runs = args.threadId.startsWith("recovery")
-          ? recoveryRuns.get(id)
-          : [];
+        const runs = isRecoveryThread ? recoveryRuns.get(id) : [];
         assert.ok(runs);
         return workerSnapshot(
           checkout,
@@ -226,12 +231,12 @@ export function recoveryLifecycle(
         );
       }
       if (name === "t3_queue") return { items: [], nextCursor: null };
-      if (name === "t3_thread_send" && args.threadId.startsWith("supervisor")) {
+      if (name === "t3_thread_send" && !isRecoveryThread) {
         const receipt = recordSupervisorWake(args, recoveryWakes);
-        assert.equal(recoveryWakes.at(-1).threadId, "recovery-" + id);
+        assert.equal(recoveryWakes.at(-1).threadId, recoveryThreadIds[id]);
         return { ...receipt, threadId: args.threadId };
       }
-      if (name === "t3_thread_send" && args.threadId.startsWith("recovery")) {
+      if (name === "t3_thread_send" && isRecoveryThread) {
         assert.equal(args.mode, "queue");
         assert.equal(args.clientRequestId, "authorization-" + id);
         const runs = recoveryRuns.get(id);
@@ -284,9 +289,9 @@ export function recoveryLifecycle(
           message: "Check delivery status for " + id,
         });
         assert.deepEqual(receipt, {
-          threadId: "recovery-" + id,
+          threadId: recoveryThreadIds[id],
           projectId: "project",
-          runId: "initial-" + id,
+          runId: initialRunIds[id],
           status: "completed",
         });
         const launched = await nativeTool("t3_thread_read", {
@@ -300,8 +305,8 @@ export function recoveryLifecycle(
       assert.notEqual(a.pid, b.pid);
       await Promise.all([a.poll(1), b.poll(1)]);
       assert.deepEqual(recoveryWakes.map((w) => w.runId).sort(), [
-        "initial-a",
-        "initial-b",
+        initialRunIds.a,
+        initialRunIds.b,
       ]);
     },
     async afterExit(nativeTool) {
@@ -309,10 +314,12 @@ export function recoveryLifecycle(
       // Script a fixed operator authorization, not an AI decision. The real
       // Observers supply wake identities; public native calls carry the reports.
       for (const id of ["a", "b"]) {
-        const wake = recoveryWakes.find((w) => w.threadId === "recovery-" + id);
+        const wake = recoveryWakes.find(
+          (w) => w.threadId === recoveryThreadIds[id],
+        );
         assert.equal(
           await readReport(nativeTool, wake),
-          fixtureReport(id, "initial-" + id),
+          fixtureReport(id, initialRunIds[id]),
         );
         const queue = await nativeTool("t3_queue", {
           threadId: wake.threadId,
@@ -332,10 +339,10 @@ export function recoveryLifecycle(
       await Promise.all([a.advance(1), b.advance(1)]);
       await Promise.all([a.poll(2), b.poll(2)]);
       assert.deepEqual(recoveryWakes.map((w) => w.runId).sort(), [
-        "initial-a",
-        "initial-b",
         "repair-a",
         "repair-b",
+        initialRunIds.a,
+        initialRunIds.b,
       ]);
       for (const id of ["a", "b"]) {
         const wake = recoveryWakes.find((w) => w.runId === "repair-" + id);
@@ -364,9 +371,9 @@ export function recoveryLifecycle(
       await restarted.poll(1);
       assert.deepEqual(
         recoveryWakes
-          .filter((w) => w.threadId === "recovery-a")
+          .filter((w) => w.threadId === recoveryThreadIds.a)
           .map((w) => w.runId),
-        ["initial-a", "repair-a", "initial-a", "repair-a"],
+        [initialRunIds.a, "repair-a", initialRunIds.a, "repair-a"],
       );
       await stopObserver(restarted);
       await stopObserver(b);
@@ -383,9 +390,9 @@ export function recoveryLifecycle(
       );
       assert.deepEqual(
         recoveryWakes
-          .filter((w) => w.threadId === "recovery-b")
+          .filter((w) => w.threadId === recoveryThreadIds.b)
           .map((w) => w.runId),
-        ["initial-b", "repair-b", "last-b"],
+        [initialRunIds.b, "repair-b", "last-b"],
       );
       assert.equal(
         recoveryOperations.filter((op) => op.view === "messages").length,
