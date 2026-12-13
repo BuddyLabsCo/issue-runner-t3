@@ -37,7 +37,7 @@ Use the returned `<runnerTerminalId>` to inspect terminal output and subprocess 
 node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId> "<launchDirectory>" <projectKey> --read <runnerTerminalId>
 ```
 
-Watch for CLI errors during the first 10 seconds after launch. If none appear, stop waiting and leave Runner running.
+Watch for CLI errors during the first 20 seconds after launch. If none appear, stop waiting and leave Runner running.
 
 ## Recovery Threads
 

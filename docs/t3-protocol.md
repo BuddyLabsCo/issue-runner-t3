@@ -83,7 +83,7 @@ sequenceDiagram
     P->>T: Open dedicated integrated Terminal (stopOnSettle: false)
     P->>T: Verify Terminal identity and start Runner
     P->>T: Read Terminal metadata and output by Thread and Terminal ID
-    Note over P,T: After 10 seconds without CLI errors, stop waiting and leave Runner running
+    Note over P,T: After 20 seconds without CLI errors, stop waiting and leave Runner running
 ```
 
 ### Create a task thread and submit an Assignment

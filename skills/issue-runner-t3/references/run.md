@@ -7,7 +7,7 @@ Require Full Access and resolve the [Project parameters](project.md). Verify `<l
 - `scope` — Selected Issues, Parent and children, or documentation target, including the user's merge preferences.
 - `selector` — CLI arguments for `<scope>` from the table. Substitute the actual Issue numbers.
 - `expectedIssueList` — The exact `issueList` required by `<scope>` in the table, including `[]`. Omit this field from the Supervisor YAML for rows marked `Preserve`.
-- `runnerCommand` — `issue-runner-t3 run --project=<projectKey> <selector>`. Add `--no-auto-merge` only for requested manual PR review of one numbered Issue or standalone documentation.
+- `runnerCommand` — `issue-runner-t3 run --project=<projectKey> <selector>`. For manual PR review, use `--no-auto-merge` with `--issue <number>` or `--document` and reject all other selectors.
 
 Update only `issueList` as shown.
 
