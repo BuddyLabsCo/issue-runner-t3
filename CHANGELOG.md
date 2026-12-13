@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.1
+## 2.0.0
 
 - fix: [issue-127] align Worker model options with the T3 CLI (#128)
 - fix: [issue-125] preserve encoded Observer IDs and private Windows credentials (#126)
