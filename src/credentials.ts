@@ -92,9 +92,9 @@ async function checkPrivate(path: string) {
     windowsAcl(
       path,
       `
-      $file = $env:ISSUE_RUNNER_T3_CREDENTIAL_PATH
-      foreach ($target in @([System.IO.Path]::GetDirectoryName($file), $file)) {
-        $acl = Get-Acl -LiteralPath $target
+      $file = [System.IO.FileInfo]::new($env:ISSUE_RUNNER_T3_CREDENTIAL_PATH)
+      foreach ($target in @($file.Directory, $file)) {
+        $acl = $target.GetAccessControl('Owner, Access')
         $allowed = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' })
         if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value -or
             $allowed.Count -eq 0 -or @($allowed | Where-Object { $_.IdentityReference.Value -ne $sid.Value }).Count -ne 0) {
@@ -138,12 +138,15 @@ function setPrivateWindowsAcl(path: string, directory: boolean) {
   windowsAcl(
     path,
     `
-    $acl = Get-Acl -LiteralPath $env:ISSUE_RUNNER_T3_CREDENTIAL_PATH
+    $target = [System.IO.${directory ? "DirectoryInfo" : "FileInfo"}]::new($env:ISSUE_RUNNER_T3_CREDENTIAL_PATH)
+    $acl = $target.GetAccessControl('Owner, Access')
     $acl.SetAccessRuleProtection($true, $false)
-    @($acl.Access) | ForEach-Object { $acl.RemoveAccessRuleSpecific($_) }
+    foreach ($rule in $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
+      $acl.RemoveAccessRuleSpecific($rule)
+    }
     if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) { $acl.SetOwner($sid) }
     $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', '${directory ? "ContainerInherit,ObjectInherit" : "None"}', 'None', 'Allow'))
-    Set-Acl -LiteralPath $env:ISSUE_RUNNER_T3_CREDENTIAL_PATH -AclObject $acl
+    $target.SetAccessControl($acl)
   `,
   );
 }
