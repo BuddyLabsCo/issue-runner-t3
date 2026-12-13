@@ -8,4 +8,4 @@ Resolve only the required variables. Stop on missing, ambiguous or invalid value
 - `projectKey` — Repository name matching `^[A-Za-z0-9._-]+$`, excluding `.` and `..`.
 - `launchDirectory` — Absolute path to `~/.issue-runner-t3/runner`. Only `init` may create it.
 - `mcpUrl` — Current T3 Server's [MCP URL](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#mcp-url). For `run`, verify the effective `platformAdapter.mcpUrl` (default `http://127.0.0.1:3773/mcp`) belongs to this server.
-- `agentStart` — Build `t3 start --provider <instance-id> --model <model>` from `orchestrator_capabilities` (`inheritedProviderInstanceId`, `inheritedModel`, `inheritedOptions`). Append `--option <id>=<value>` for strings and `--boolean-option <id>=true|false` for Booleans. Verify the selection, `canRunChildTask: true` and Full Access against the catalog.
+- `agentStart` — Build `t3 start --provider <instance-id> --model <model>` from `orchestrator_capabilities` (`inheritedProviderInstanceId`, `inheritedModel`, `inheritedOptions`). Append `--option <id>=<value>` for each option. Verify the selection, `canRunChildTask: true` and Full Access against the catalog.

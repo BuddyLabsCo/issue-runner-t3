@@ -3231,7 +3231,7 @@ test("installed Worker profiles round-trip typed model options and reject incorr
     { id: "effort", value: "high" },
     { id: "fastMode", value: false },
     { id: "ultracode", value: true },
-    { id: "choice", value: "true" },
+    { id: "choice", value: "True" },
   ];
   let expected = inherited,
     returned = inherited,
@@ -3314,9 +3314,9 @@ test("installed Worker profiles round-trip typed model options and reject incorr
     };
     const config = await initProject(cli, launch, "demo", server.endpoint);
     config.agents.implement.start =
-      "t3 start --provider fixture --model current --option effort=high --boolean-option fastMode=false --boolean-option ultracode=true --option choice=true";
+      "t3 start --provider fixture --model current --option effort=high --option fastMode=false --option ultracode=true --option choice=True";
     config.agents.review.start =
-      "t3 start --provider fixture --model current --option effort=high --boolean-option fastMode=true --boolean-option ultracode=false --option choice=false";
+      "t3 start --provider fixture --model current --option effort=high --option fastMode=true --option ultracode=false --option choice=1";
     const configPath = join(launch, "demo", "config.yaml");
     await writeFile(configPath, stringify(config));
     const saved = parse(await readFile(configPath, "utf8"));
@@ -3325,22 +3325,22 @@ test("installed Worker profiles round-trip typed model options and reject incorr
       { id: "effort", value: "high" },
       { id: "fastMode", value: true },
       { id: "ultracode", value: false },
-      { id: "choice", value: "false" },
+      { id: "choice", value: "1" },
     ];
     returned = Object.fromEntries(expected.map(({ id, value }) => [id, value]));
     await run("valid-edited-options", saved.agents.review.start);
     for (const receipt of [
-      { effort: "high", fastMode: "true", ultracode: "false", choice: "false" },
-      { effort: "high", fastMode: true, ultracode: false, choice: false },
-      { effort: "high", fastMode: true, choice: "false" },
-      { effort: "high", fastMode: false, ultracode: false, choice: "false" },
+      { effort: "high", fastMode: "true", ultracode: "false", choice: "1" },
+      { effort: "high", fastMode: true, ultracode: false, choice: 1 },
+      { effort: "high", fastMode: true, choice: "1" },
+      { effort: "high", fastMode: false, ultracode: false, choice: "1" },
     ]) {
       returned = receipt;
       await run("launch-invalid-typed-options", saved.agents.review.start);
     }
     for (const invalid of [
-      "--boolean-option fastMode=1",
-      "--boolean-option fastMode=true --option fastMode=true",
+      "--option fastMode=",
+      "--option fastMode=true --option fastMode=false",
     ]) {
       await run(
         "invalid-profile",

@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 
 const startUsage =
-  "Expected t3 start --provider <instance-id> --model <model> [--option <id>=<string>] [--boolean-option <id>=<true|false>].";
+  "Expected t3 start --provider <instance-id> --model <model> [--option <id>=<value>].";
 
 export function startSelection(command: string) {
   const [tool, action, ...args] = command.trim().split(/\s+/);
@@ -12,7 +12,6 @@ export function startSelection(command: string) {
       provider: { type: "string" },
       model: { type: "string" },
       option: { type: "string", multiple: true },
-      "boolean-option": { type: "string", multiple: true },
     },
     tokens: true,
   });
@@ -26,26 +25,15 @@ export function startSelection(command: string) {
     throw new Error(startUsage);
 
   const options: Array<{ id: string; value: string | boolean }> = [];
-  for (const token of tokens) {
-    if (
-      token.kind !== "option" ||
-      !["option", "boolean-option"].includes(token.name)
-    )
-      continue;
-    const option = token.value ?? "";
+  for (const option of values.option ?? []) {
     const separator = option.indexOf("=");
     const id = option.slice(0, separator);
     const value = option.slice(separator + 1);
-    if (
-      separator <= 0 ||
-      !value ||
-      options.some((o) => o.id === id) ||
-      (token.name === "boolean-option" && value !== "true" && value !== "false")
-    )
+    if (separator <= 0 || !value || options.some((o) => o.id === id))
       throw new Error(startUsage);
     options.push({
       id,
-      value: token.name === "boolean-option" ? value === "true" : value,
+      value: value === "true" || value === "false" ? value === "true" : value,
     });
   }
   return {

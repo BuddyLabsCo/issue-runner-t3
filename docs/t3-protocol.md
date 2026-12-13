@@ -75,15 +75,22 @@ sequenceDiagram
     participant P as Supervisor
     S->>T: orchestrator_capabilities, t3_thread_read, t3_project_read
     T-->>S: Owning Project and workspace root
-    Note over S: Update issueList as needed and choose the CLI selector
-    S->>T: t3_thread_launch (root, full Supervisor instructions, role directory, task details and command)
+    S->>S: Update issueList if needed and select the CLI command
+    S->>T: t3_thread_launch (root, Supervisor instructions,<br/>role directory, task and command)
     T-->>S: Supervisor Thread receipt
     T->>P: Initial Native Turn
-    Note over P: Before each launch or restart, verify repository, checkout and issueList (if expectedIssueList is provided). Stop on mismatch.
-    P->>T: Open dedicated integrated Terminal (stopOnSettle: false)
-    P->>T: Verify Terminal identity and start Runner
-    P->>T: Read Terminal metadata and output by Thread and Terminal ID
-    Note over P,T: After 20 seconds without CLI errors, stop waiting and leave Runner running
+    loop Each launch or restart
+        P->>P: Verify repository and checkout<br/>Compare issueList if expectedIssueList is set
+        break Any mismatch
+            P->>P: Stop before launch
+        end
+        P->>T: Open Terminal (stopOnSettle: false)
+        P->>T: Verify Terminal identity and start Runner
+        loop Watch startup for 20 seconds or until a CLI error
+            P->>T: Read metadata and output by Thread and Terminal ID
+        end
+        Note over P,T: Leave Runner running after the startup check
+    end
 ```
 
 ### Create a task thread and submit an Assignment
@@ -140,17 +147,69 @@ sequenceDiagram
 
 ### Observe Worker settlement
 
-Core subscribes before submitting an Assignment. The Adapter polls the Thread and correlates acknowledged native run IDs with the latest Native Turn. It retains terminal evidence even while a newer Turn is active or blocked.
+```mermaid
+sequenceDiagram
+    participant C as Core
+    participant A as T3 Adapter
+    participant T as Native T3
+    C->>A: Subscribe before submitting the Assignment
+    loop While subscribed
+        A->>T: t3_thread_read (activity)
+        break Thread missing or archived
+            A-->>C: session_closed
+        end
+        alt Query or authorization failure
+            A->>A: Retry on the next poll
+        else Verified Worker Thread
+            T-->>A: Recent Turns, newest first
+            A->>A: Remember settled submissions by runId
+            opt Pending requests
+                A->>T: t3_pending_request (list)
+                T-->>A: User question IDs only
+                loop Each new question ID in this Session
+                    A-)T: Queue Supervisor wake (requestId, nativeRunId null)
+                end
+            end
+            opt Latest submission acknowledged and Thread quiescent
+                A->>A: Confirm Worker readiness
+            end
+        end
+    end
+    Note over A,T: Revocation, unsubscribe or disposal stops polling without archiving
+```
 
-[T3 0.1.14 returns recent runs in descending ordinal order](https://github.com/pingdotgg/t3code/blob/c0eed7328db2609e5a535be704e90638aef1c111/apps/server/src/mcp/OrchestratorMcpService.ts#L3746). If the total run count exceeds 50 and a complete 50-run window omits an unconfirmed submission, the Adapter requests its exact run with a short, abortable `t3_thread_wait`. A matching terminal result establishes settlement; the oldest returned ordinal bounds the missing run's ordinal. Missing, timed-out, mismatched or nonterminal results leave readiness unconfirmed.
+### Confirm Worker readiness
 
-Before emitting `input_ready`, the Adapter checks the queue and re-reads the Thread in the messages view. It follows decreasing `beforePosition` cursors until it establishes the relevant Turn's final reply, prompt or history boundary. Each page must still confirm the same settled Turn.
-
-Initial idle state, unacknowledged submissions, pending work and a final reply starting with `[action required]` suppress readiness. A failed or interrupted relevant Turn can still be ready. Core alone checks Handoff evidence and applies recovery and correction limits.
-
-Pending request counts trigger a native question list lookup, not an assumption that the Worker needs an answer. Only listed user question IDs and confirmed action-required replies wake the Supervisor. The Adapter deduplicates each question or Turn within the Session and continues polling independently of notification delivery. Native question lists do not identify the associated Turn; the notification leaves that association unknown. When available, the latest acknowledged Core submission includes its Core message and Assignment IDs, plus the native message and run IDs. These identify the submission, not the origin of a later blocker. The Supervisor rechecks current native state before answering or queueing a continuation. Separate reads and sends cannot atomically prevent a concurrent human Turn.
-
-The Adapter emits `session_closed` for confirmed disappearance or unexpected archival, not for query or authorization failures. Polling reconciles temporary failures; revocation, unsubscribe and disposal stop observation without archiving retained Threads. Separate state and queue reads cannot guarantee an atomic readiness lock against concurrent human input.
+```mermaid
+sequenceDiagram
+    participant C as Core
+    participant A as T3 Adapter
+    participant T as Native T3
+    opt Over 50 Turns and a submission missing from the latest 50
+        A->>T: t3_thread_wait (one missing runId per poll, 250 ms)
+        opt Matching terminal result
+            A->>A: Bound its ordinal below the oldest returned Turn
+        end
+    end
+    break Any submission still unsettled or unconfirmed
+        A->>A: Wait for the next poll
+    end
+    A->>T: t3_queue (list, limit 1)
+    T-->>A: Empty queue
+    loop Until the final reply, prompt or history boundary
+        A->>T: t3_thread_read (messages, decreasing beforePosition)
+        T-->>A: Message page
+        break Turn changed, new submission or incomplete evidence
+            A->>A: Wait for the next poll
+        end
+    end
+    alt Final reply starts with [action required]
+        A-)T: Queue Supervisor wake once per runId in this Session
+    else New settled Turn, including failure or interruption
+        A-->>C: input_ready
+        C->>C: Verify Handoff and enforce recovery and correction limits
+    end
+```
 
 ### Archive a task thread
 
@@ -177,39 +236,76 @@ sequenceDiagram
 
 ### Handle uncertain create/send requests
 
-For Worker launches, the Adapter uses a unique `clientRequestId` for each attempt and includes it in failure diagnostics. For Worker submissions, it uses Core's `messageId` as the T3 request key and tracks the returned native message and run IDs separately. A missing or invalid Worker receipt fails the operation without automatic replay.
-
-Each Supervisor wake uses its own `clientRequestId`. For these wakes only, the Adapter retries a transient connection failure, timeout or temporary server outage once using the same `clientRequestId`, target and message. Replay requires the same saved access token and authorization scope. Permanent rejections and invalid returned receipts do not trigger replay. A receipt acknowledges submission, not execution. The Adapter logs final notification failures in Runner's Terminal without interrupting Core.
-
-Core owns Assignment and Handoff verification, Pauses, recovery and stage Worktree cleanup. The Adapter retains unverified or busy Worker resources for Core and the Supervisor to reconcile. Disposing the Adapter does not archive Threads or delete Worktrees.
-
-
-### Observe a Recovery Thread
-
-The Observer is a separate CLI process in the Supervisor's dedicated Terminal. It reads the containing Supervisor and native Project, verifies the configured checkout and repository, then binds the exact Recovery Thread and initial Native Turn.
-
 ```mermaid
 sequenceDiagram
-    participant O as Observer
+    participant C as Core
+    participant A as T3 Adapter
     participant T as Native T3
-    participant S as Supervisor
-    O->>T: t3_thread_read (Recovery, activity)
-    opt Initial Turn missing from recentRuns
-        O->>T: t3_thread_wait (exact initial run, 250 ms)
+    alt Launch Worker
+        A->>T: t3_thread_launch (fresh clientRequestId)
+    else Submit Assignment
+        A->>T: t3_thread_send (clientRequestId = Core messageId)
     end
-    alt Pending native question
-        O->>T: t3_pending_request (list)
-        T-->>O: Exact requestIds
-        O->>T: t3_thread_send (queue wake to Supervisor)
-        T-->>S: Native question wake
-    else Quiescent terminal Turn
-        O->>T: t3_queue (list)
-        O->>T: t3_thread_read (confirm)
-        O->>T: t3_thread_send (queue wake to Supervisor)
-        T-->>S: Turn settlement wake
+    alt Valid receipt
+        T-->>A: Thread ID or native message and run IDs
+    else Missing or invalid receipt
+        A-->>C: Fail with request ID, no replay
+        Note over C,A: Retain uncertain Threads and Worktrees for reconciliation
     end
 ```
 
-Poll every five seconds; retry failed queries after ten seconds. A settlement requires a terminal Native Turn, empty queue, no pending requests or known background work, and a confirming Thread read. The pending-request list returns user question IDs, not approval requests. Associate a Native Turn only when the activity item explicitly identifies both the request and run.
+### Deliver a Supervisor wake
 
-Wakes contain the Recovery Thread ID, native link (or `null` when unavailable), observed status, and exact run or request ID. The Supervisor reads the Recovery Thread by ID and decides the next step. Deduplicate per Observer by notification kind and run or request ID. The existing bounded notification retry uses the same request key. A receipt acknowledges submission only. Log confirmed disappearance or archival in the Observer Terminal without sending a wake or changing Thread history.
+```mermaid
+sequenceDiagram
+    participant N as Adapter or Observer
+    participant T as Native T3
+    participant S as Supervisor
+    N->>T: t3_thread_send (queue, fresh clientRequestId)
+    opt Transient failure or timeout with unchanged token and scope
+        N->>T: Retry once with the same ID, target and message
+    end
+    alt Valid receipt
+        T-->>N: Submission acknowledged
+        T-->>S: Deliver wake when scheduled
+        S->>T: Recheck current state before acting
+        Note over S,T: Human input can arrive between the read and the response
+    else Rejection, invalid receipt or final failure
+        N->>N: Log in Terminal and let Core continue
+    end
+```
+
+### Observe a Recovery Thread
+
+```mermaid
+sequenceDiagram
+    participant S as Supervisor
+    participant O as Observer
+    participant T as Native T3
+    S->>O: Start in dedicated Terminal<br/>(Recovery threadId, initial runId)
+    O->>T: t3_thread_read (Supervisor), t3_project_read
+    O->>O: Verify Supervisor, checkout and repository
+    loop Every 5 seconds, 10 seconds after a query failure
+        O->>T: t3_thread_read (Recovery, activity)
+        break Thread missing or archived
+            O->>O: Log and exit without a wake
+        end
+        opt Initial Turn missing from recentRuns
+            O->>T: t3_thread_wait (initial runId, 250 ms)
+        end
+        alt Pending requests
+            O->>T: t3_pending_request (list)
+            T-->>O: User question IDs only
+            O->>T: Queue wake per new requestId<br/>Include runId only if activity links it
+        else Initial Turn settled and Thread quiescent
+            O->>T: t3_queue (list)
+            T-->>O: Empty queue
+            O->>T: t3_thread_read (confirm same settled Turn)
+            O->>T: Queue wake for initial and latest Turns, once per runId
+        end
+        opt Wake delivered
+            T-->>S: threadId, link or null, status and event ID
+            S->>T: Read Recovery Thread by ID
+        end
+    end
+```
