@@ -40,8 +40,9 @@ childProcess.execFileSync = (file, args, options) => {
     "auth",
     "session",
     "issue",
-    "--scope",
-    "terminal:operate",
+    ...(args.includes("terminal:operate")
+      ? ["--scope", "terminal:operate"]
+      : []),
     ...(args.includes("terminal:read") ? ["--scope", "terminal:read"] : []),
     "--ttl",
     "5m",
@@ -92,6 +93,10 @@ function readTerminalMetadata() {
 }
 
 function observedMetadata(terminals, interrupted) {
+  if (mode === "runner-failed" && terminals[0]) {
+    delete terminals[0].status;
+    terminals[0].hasRunningSubprocess = false;
+  }
   if (
     mode === "absent-observer" ||
     (mode === "interrupt-disappears" && interrupted)
@@ -171,6 +176,7 @@ globalThis.WebSocket = class extends EventTarget {
         "terminal.open",
         "terminal.write",
         "terminal.close",
+        "terminal.observe",
         "subscribeTerminalMetadata",
       ].includes(tag),
     );
@@ -180,6 +186,27 @@ globalThis.WebSocket = class extends EventTarget {
         _tag: "Chunk",
         requestId: request.id,
         values: [{ type: "snapshot", terminals }],
+      });
+      return;
+    }
+    if (tag === "terminal.observe") {
+      const snapshot = {
+        threadId: mode === "wrong-thread" ? "other-thread" : payload.threadId,
+        terminalId: mode === "wrong-terminal" ? "term-2" : payload.terminalId,
+        status: "running",
+        history:
+          mode === "runner-failed"
+            ? "\x1b[31mStartup failed\x1b[0m\r\n"
+            : "Running",
+      };
+      this.respond({
+        _tag: "Chunk",
+        requestId: request.id,
+        values: [
+          mode === "closed"
+            ? { type: "closed" }
+            : { type: "snapshot", snapshot },
+        ],
       });
       return;
     }

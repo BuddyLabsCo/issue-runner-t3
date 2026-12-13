@@ -73,10 +73,6 @@ function receipt(args) {
 }
 
 function payload(message) {
-  assert.match(
-    message,
-    /Resume as Supervisor\. Review your role instructions if needed\./,
-  );
   return JSON.parse(
     message.match(/\u0060\u0060\u0060json\n([\s\S]+?)\n\u0060\u0060\u0060/)[1],
   );

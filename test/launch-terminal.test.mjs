@@ -78,6 +78,7 @@ test("skill launcher opens a new terminal in the current thread and starts Runne
     "0",
   ]);
   assert.equal(auth.args[0], "auth");
+  assert.ok(auth.args.includes("terminal:operate"));
   assert.equal(ticket.ticket, true);
   assert.equal(open.tag, "terminal.open");
   assert.equal(open.payload.threadId, "current-thread");
@@ -93,6 +94,72 @@ test("skill launcher opens a new terminal in the current thread and starts Runne
   assert.doesNotMatch(
     result.stdout + result.stderr,
     /fixture-token|fixture-ticket/,
+  );
+});
+
+test("--read reports recent output and subprocess activity without operating the Terminal", async (t) => {
+  const { run, calls } = await fixture(t);
+  const launch = run(["--issue", "42"]);
+  assert.equal(launch.status, 0, launch.stderr);
+  const terminalId = launch.stdout.match(
+    /T3 terminal (issue-runner-[\w-]+)/,
+  )[1];
+  const start = (await calls()).length;
+  for (const mode of ["running", "runner-failed"]) {
+    const result = run(["--read", terminalId], mode);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      hasRunningSubprocess: mode === "running",
+      history: mode === "running" ? "Running" : "Startup failed\r\n",
+    });
+  }
+  const reads = (await calls()).slice(start);
+  for (const call of reads.filter((call) => call.args?.[0] === "auth")) {
+    assert.ok(call.args.includes("terminal:read"));
+    assert.ok(!call.args.includes("terminal:operate"));
+  }
+  const requests = reads.filter((call) => call.tag);
+  assert.deepEqual(
+    requests.map((call) => call.tag),
+    [
+      "subscribeTerminalMetadata",
+      "terminal.observe",
+      "subscribeTerminalMetadata",
+      "terminal.observe",
+    ],
+  );
+  assert.deepEqual(requests[1].payload, {
+    threadId: "current-thread",
+    terminalId,
+    maxHistoryBytes: 16384,
+  });
+});
+
+test("--read rejects missing, closed or mismatched Terminals without exposing output", async (t) => {
+  const { run, calls } = await fixture(t);
+  const result = run(["--observe", "recovery", "initial"]);
+  const terminalId = result.stdout.match(/Observer Terminal (\S+)/)[1];
+  const start = (await calls()).length;
+  for (const mode of [
+    "absent-observer",
+    "closed",
+    "wrong-thread",
+    "wrong-terminal",
+    "malformed-status",
+  ]) {
+    const read = run(["--read", terminalId], mode);
+    assert.equal(read.status, 1, mode);
+    assert.equal(read.stdout, "");
+    assert.doesNotMatch(read.stderr, /Running|fixture-token|fixture-ticket/);
+  }
+  assert.ok(
+    (await calls())
+      .slice(start)
+      .every(
+        (call) =>
+          !call.tag ||
+          ["subscribeTerminalMetadata", "terminal.observe"].includes(call.tag),
+      ),
   );
 });
 
@@ -162,6 +229,9 @@ test("invalid Runner selectors are refused before requesting credentials", async
     ["--parent", "42", "--no-auto-merge"],
     ["--issue", "0"],
     ["--issue", "42", ";", "echo"],
+    ["--read"],
+    ["--read", "term;echo"],
+    ["--read", "term-1", "extra"],
   ]) {
     assert.notEqual(run(selector).status, 0);
   }
@@ -274,7 +344,7 @@ test("Observer Terminal operations fail closed on unsafe IDs, malformed status a
   )[1];
   const malformed = run(["--stop-observer", id], "malformed-status");
   assert.notEqual(malformed.status, 0);
-  assert.match(malformed.stderr, /Invalid Observer Terminal status/);
+  assert.match(malformed.stderr, /Invalid Terminal metadata/);
   assert.equal(
     (await calls()).filter((call) => call.tag === "terminal.close").length,
     0,

@@ -10,6 +10,7 @@
   },
   "files": [
     "dist",
+    "templates",
     "skills/issue-runner-t3"
   ],
   "engines": {

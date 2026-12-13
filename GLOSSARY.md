@@ -17,7 +17,7 @@ The native T3 conversation that holds a Worker's history and can outlive an Agen
 One live Core CLI invocation.
 
 **Delivery Task**:
-An authorized delivery request within one Project. It can span successive Runs.
+Work selected for delivery within one Project by the user or the AI. It can span successive Runs.
 
 **Supervisor**:
 The Agent responsible for coordinating one Delivery Task, with at most one live Run at a time.
@@ -26,7 +26,7 @@ The Agent responsible for coordinating one Delivery Task, with at most one live 
 One execution within a T3 Thread, distinct from a Core Run.
 
 **Recovery Task**:
-A Supervisor-assigned investigation and, when authorized, remediation of an exception.
+An investigation assigned by the Supervisor, including any repairs it explicitly authorizes.
 
 **Recovery Agent**:
 The Agent responsible for one Recovery Task.
