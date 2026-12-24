@@ -25,9 +25,8 @@ Update only `issueList` as shown.
 
 Use the first applicable rule for both manual and automatic delivery.
 
-1. Honor an explicit request to use the current Thread or open a new top-level Thread. This takes precedence for restarts too.
-2. For a requested restart in this Delivery Task's existing Supervisor Thread, reuse it.
-3. Determine the current Thread's context usage. Reuse the Thread below 50,000 tokens. Open a new top-level Thread at 50,000 tokens or above, or when you cannot determine the usage reliably.
+1. Honor an explicit request to use the current Thread or open a new top-level Thread.
+2. Determine the current Thread's context usage. Reuse the Thread below 50,000 tokens. Open a new top-level Thread at 50,000 tokens or above, or when you cannot determine the usage reliably.
 
 Resolve `referencesDirectory` to the absolute directory containing this file and `supervisor.md`. Use the following task context.
 
