@@ -11,4 +11,5 @@
 1. Check latest `issue-runner-agent-t3`, both global packages, CLI links and Skill against the installed latest bundle if available.
 2. If changes are needed, show version/actions. Require approval and confirmation all Runner processes stopped; do not inspect or terminate them.
 3. Uninstall global legacy `issue-runner-t3` if present; install approved exact version globally if needed, including after legacy removal or broken CLI links. Replace the invoked Skill with the bundled Skill.
-4. Stop on failure and report completed/failed actions.
+4. Verify [T3 MCP authorization](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#mcp-authorization) with `issue-runner-t3 auth status` and the Supervisor's [`issue-runner-mcp` registration](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#core-control-mcp) with `listRuns`. Apply any approved repairs and recheck.
+5. Stop on failure and report completed/failed actions.

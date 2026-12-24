@@ -9,7 +9,7 @@ Meet the [Core prerequisites](https://github.com/BuddyLabsCo/issue-runner-core/b
 - **T3 Code:** the `t3` CLI on `PATH` and at least one available, authenticated provider with advertised models (`orchestrator_capabilities`, `canRunChildTask: true`). Configure providers in T3 settings.
 - **Access mode:** run Issue Runner's Agents in Full Access mode. Use only trusted repositories and environments; interactive permission approvals are outside the supported workflow.
 - **Runner:** install with `npm install --global issue-runner-agent-t3`; check `issue-runner-t3 --version`.
-- **Core control** — Register the [Core MCP server](#core-control-mcp) globally as `issue-runner-mcp` in each Agent harness used by the Supervisor or Recovery Agents.
+- Register the [Core control MCP server](#core-control-mcp) as `issue-runner-mcp` for each Supervisor provider. Its Recovery Agents use the same provider.
 
 ### Install the companion skill
 
@@ -74,7 +74,7 @@ Use [manual invocation](skills/issue-runner-t3/references/manual.md) in the T3 P
 1. `$issue-runner-t3 setup` — check prerequisites, including Full Access, T3 authorization and access to the `issue-runner-mcp` MCP server. Approve any installation, repair or settings change before it happens.
 2. `$issue-runner-t3 init` — create the Project files, then review the generated configuration and confirm only the prompts for enabled workflows. Existing Projects are preserved.
 3. `$issue-runner-t3 run` — start a dedicated Supervisor for the selected Delivery Task. The Supervisor launches Runner in its Integrated Terminal and coordinates delivery.
-4. `$issue-runner-t3 upgrade` — check versions before proposing an upgrade. Approve the target version and confirm Runner has stopped before updating the CLI and complete Skill bundle together.
+4. `$issue-runner-t3 upgrade` checks versions and both MCP connections. Approve the target version and any MCP repairs, and confirm Runner has stopped before applying changes.
 5. `$issue-runner-t3 cleanup` — review the owning Project's deletion plan, confirm Runner has stopped, and approve cleanup. Preserve `config.yaml` and all User Prompts under `prompts/`.
 
 ### Automatic delivery

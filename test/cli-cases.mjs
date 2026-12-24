@@ -32,7 +32,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { substitute, unauthorized } from "./fixtures/mcp-substitute.mjs";
-import { recoveryLifecycle } from "./fixtures/recovery-lifecycle.mjs";
 
 let root, bin, packageRoot;
 function windowsPowerShellEnv(overrides) {
@@ -1682,7 +1681,6 @@ async function installedWorkerDelivery({
   sendReceiptOverride,
   recovery,
   resume = false,
-  observerLifecycle = false,
   intervention = false,
   skip = false,
 } = {}) {
@@ -1690,12 +1688,6 @@ async function installedWorkerDelivery({
   const { home, launch, cli } = await cliFixture();
   const { checkout, worktree } = await gitFixture(home, launch);
   const wakes = [];
-  const lifecycle = observerLifecycle
-    ? recoveryLifecycle(cli, launch, checkout, packageRoot, {
-        workerSnapshot,
-        recordSupervisorWake,
-      })
-    : undefined;
   const stateFile = join(launch, "fixture.json");
   const gh = join(launch, "gh.mjs");
   const log = join(launch, "run.log");
@@ -1748,8 +1740,6 @@ async function installedWorkerDelivery({
   const server = await adapterProject(
     launch,
     async (name, args) => {
-      if (lifecycle?.matches(name, args)) return lifecycle.respond(name, args);
-
       if (name === "t3_thread_read") {
         assert.ok(["launcher", "worker"].includes(args.threadId));
         if (intervention && args.threadId === "worker" && sends > 0) {
@@ -2088,7 +2078,7 @@ async function installedWorkerDelivery({
       "Issue Runner fixture",
     );
     await client.connect(transport, { timeout: 10_000 });
-    if (intervention || observerLifecycle) {
+    if (intervention) {
       native = new Client({ name: "native-fixture", version: "1" });
       await native.connect(
         new StreamableHTTPClientTransport(new URL(server.endpoint), {
@@ -2665,7 +2655,6 @@ async function installedWorkerDelivery({
       ],
     );
     assert.equal(completed.issues[0].outcome, "no_change");
-    await lifecycle?.beforeExit(nativeTool);
 
     assert.equal(
       (await tool("endRun", { runId: completed.run.runId })).isError,
@@ -2688,9 +2677,7 @@ async function installedWorkerDelivery({
     assert.equal(exited.isError, true);
     assert.equal(exited.structuredContent.code, "RUN_NOT_FOUND");
     assert.deepEqual((await tool("listRuns")).structuredContent, { runs: [] });
-    await lifecycle?.afterExit(nativeTool);
   } finally {
-    await lifecycle?.dispose();
     child?.kill();
     await run?.catch(() => {});
     await client.close();
@@ -2699,133 +2686,8 @@ async function installedWorkerDelivery({
   }
 }
 
-test("installed Core MCP discovers a Run and exits it after verifying the Handoff; independent packed Observers continue", () =>
-  installedWorkerDelivery({ observerLifecycle: true }));
-test("installed Observer validates CLI identity and rejects a different configured Project on the same endpoint", async () => {
-  const { cli, launch } = await cliFixture();
-  const nativeCheckout = join(launch, "native");
-  const otherCheckout = join(launch, "other");
-  for (const directory of [nativeCheckout, otherCheckout]) {
-    await mkdir(directory);
-    execFileSync("git", ["init", "-b", "main", directory], { stdio: "pipe" });
-    execFileSync(
-      "git",
-      [
-        "-C",
-        directory,
-        "remote",
-        "add",
-        "origin",
-        "https://github.com/fixture/repo.git",
-      ],
-      { stdio: "pipe" },
-    );
-  }
-  const operations = [];
-  let wrongRecoveryProject = false;
-  const server = await adapterProject(
-    launch,
-    (name, args) => {
-      operations.push({ name, args });
-      assert.equal(name, "t3_thread_read");
-      return workerSnapshot(nativeCheckout, {
-        threadId: args.threadId,
-        archived: args.threadId === "recovery" && !wrongRecoveryProject,
-        projectId:
-          args.threadId === "recovery" && wrongRecoveryProject
-            ? "other-project"
-            : "project",
-      });
-    },
-    nativeCheckout,
-  );
-  try {
-    assert.equal(
-      (await cli(["auth", "login", server.endpoint], { approve })).code,
-      0,
-    );
-    const config = await initProject(cli, launch, "demo", server.endpoint);
-    const configPath = join(launch, "demo", "config.yaml");
-    const save = (checkout, repository) =>
-      writeFile(configPath, stringify({ ...config, checkout, repository }));
-    const args = [
-      "observe",
-      "--project",
-      "demo",
-      "--thread",
-      "recovery",
-      "--run",
-      "initial",
-    ];
-    const observe = (args, supervisorId = "supervisor-cli") =>
-      cli(args, { env: { T3CODE_THREAD_ID: supervisorId } });
-    for (const bad of [
-      args.slice(0, -2),
-      [...args, "--run", "other"],
-      ["observe", "--project", "../demo", ...args.slice(3)],
-    ]) {
-      const result = await observe(bad);
-      assert.notEqual(result.code, 0);
-      assert.match(result.output, /Usage:/);
-    }
-    for (const id of ["", "recovery"]) {
-      const result = await observe(args, id);
-      assert.notEqual(result.code, 0);
-      assert.match(result.output, /Supervisor's T3 integrated terminal/);
-    }
-    const wrongSupervisor = await observe([
-      ...args,
-      "--supervisor",
-      "other-supervisor",
-    ]);
-    assert.notEqual(wrongSupervisor.code, 0);
-    assert.match(wrongSupervisor.output, /Supervisor's T3 integrated terminal/);
-    assert.deepEqual(operations, []);
-    await save(otherCheckout, "fixture/repo");
-    const wrongCheckout = await observe(args);
-    assert.notEqual(wrongCheckout.code, 0);
-    assert.match(
-      wrongCheckout.output,
-      /Selected Project checkout does not match/,
-    );
-    await save(nativeCheckout, "other/repo");
-    const wrongRepository = await observe(args);
-    assert.notEqual(wrongRepository.code, 0);
-    assert.match(
-      wrongRepository.output,
-      /Selected Project repository does not match/,
-    );
-    assert.deepEqual(
-      operations.map((op) => op.args.threadId),
-      ["supervisor-cli", "supervisor-cli"],
-    );
-    await save(nativeCheckout, "FIXTURE/repo");
-    const result = await observe(args);
-    assert.equal(result.code, 0, result.output);
-    assert.match(result.output, /Recovery Thread recovery: T3 Thread archived/);
-    assert.deepEqual(
-      operations.map((op) => op.args.threadId),
-      ["supervisor-cli", "supervisor-cli", "supervisor-cli", "recovery"],
-    );
-    // Keep the selected configuration and containing Supervisor valid; only
-    // the unarchived Recovery Thread belongs to a different native Project.
-    wrongRecoveryProject = true;
-    const wrongRecovery = await observe(args);
-    assert.notEqual(wrongRecovery.code, 0);
-    assert.match(
-      wrongRecovery.output,
-      /Saved T3 thread belongs to another project/,
-    );
-    assert.deepEqual(
-      operations.slice(-2).map((op) => op.args.threadId),
-      ["supervisor-cli", "recovery"],
-    );
-    assert.equal(operations.length, 6);
-    assert.ok(operations.every((op) => op.name === "t3_thread_read"));
-  } finally {
-    await server.close(true);
-  }
-});
+test("installed Core MCP discovers a Run and exits it after verifying the Handoff", () =>
+  installedWorkerDelivery());
 
 test("installed Core observes Handoff across explicit Worker intervention and superseded blockers", () =>
   installedWorkerDelivery({ intervention: true }));

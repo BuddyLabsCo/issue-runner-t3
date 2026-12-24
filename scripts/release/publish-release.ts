@@ -226,7 +226,6 @@ function validateReadiness(
   for (const file of [
     "dist/cli.js",
     "dist/adapter.js",
-    "dist/observer.js",
     "dist/native-thread.js",
     "dist/model-selection.js",
     "dist/authorization.js",
@@ -234,7 +233,6 @@ function validateReadiness(
     "dist/oauth.js",
     "templates/supervisor-wake.md",
     "templates/worker-intervention.md",
-    "templates/recovery-wake.md",
     "skills/issue-runner-t3/SKILL.md",
     "skills/issue-runner-t3/scripts/launch-terminal.mjs",
   ]) {

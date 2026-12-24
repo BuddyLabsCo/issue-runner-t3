@@ -39,7 +39,6 @@ export const readyPackage = {
     "dist/cli.js": 'console.log("issue-runner-t3 0.1.1 (core 0.1.1)");\n',
     "dist/adapter.js":
       "export const contractVersion = 1; export async function createPlatformAdapter() {}\n",
-    "dist/observer.js": "export {};\n",
     "dist/native-thread.js": "export {};\n",
     "dist/model-selection.js": "export {};\n",
     "dist/authorization.js": "export {};\n",
@@ -47,7 +46,6 @@ export const readyPackage = {
     "dist/oauth.js": "export {};\n",
     "templates/supervisor-wake.md": "# Core notification\n",
     "templates/worker-intervention.md": "# Worker intervention\n",
-    "templates/recovery-wake.md": "# Recovery Thread notification\n",
     "skills/issue-runner-t3/SKILL.md": "# T3 companion skill\n",
     "skills/issue-runner-t3/scripts/launch-terminal.mjs": "export {};\n",
     "README.md": "# issue-runner-t3\n",

@@ -14,7 +14,9 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | `t3_thread_read` | `threadId`, `view`, `runLimit`, `beforePosition` | Thread identity, Project, Worktree, recent Native Turns and paged messages |
 | `t3_thread_wait` | `threadId`, exact `runId`, `timeoutMs` | Reconcile historical Native Turn settlement |
 | `t3_thread_launch` | `projectId`, `title`, `modelSelection`, `workspaceStrategy`, `clientRequestId` | Create an idle task thread |
-| `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages and Supervisor wakes |
+| `delegate_task` | `task`, `mode: "async"` | Start a Recovery child in the Supervisor's Thread |
+| `task_status` | `taskId` | Read the Recovery result after T3 reports completion |
+| `t3_thread_send` | `threadId`, `message`, `mode: "queue"`, `clientRequestId` | Queue Core messages, Supervisor wakes, and follow-up instructions |
 | `t3_thread_interrupt` | `threadId`, exact prior `runId` | Request ordinary interruption during explicit resume |
 | `t3_pending_request` | `threadId`, `action: "list"` | List exact pending native user question IDs (`requestIds: string[]`) |
 | `t3_queue` | `threadId`, `action: "list"`, `limit: 1` | Check for queued turns |
@@ -33,17 +35,14 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | Interface | Parameters used | Purpose |
 | --- | --- | --- |
 | `t3 thread show` | Current thread ID | Verify local thread |
-| `t3 auth session issue` | `terminal:read` for `--read`, `terminal:operate` for Runner launch, both for Observer operations, TTL 5m | Terminal session credential |
+| `t3 auth session issue` | `terminal:read` for `--read`, `terminal:operate` for Runner launch, TTL 5m | Terminal session credential |
 | `POST /api/auth/websocket-ticket/rpc` | Bearer credential | WebSocket ticket |
-| `terminal.open` | `threadId`, new `terminalId`, `cwd`, `stopOnSettle: false` | Open Runner or Observer Terminal |
-| `terminal.write` | `threadId`, `terminalId`, command plus Enter or Ctrl-C | Start or interrupt the exact command |
+| `terminal.open` | `threadId`, new `terminalId`, `cwd`, `stopOnSettle: false` | Open Runner Terminal |
+| `terminal.write` | `threadId`, `terminalId`, command plus Enter | Start Runner |
 | `subscribeTerminalMetadata` | Empty payload, initial correlated stream snapshot | Check the exact Terminal and subprocess without opening it |
 | `terminal.observe` | `threadId`, `terminalId`, `maxHistoryBytes: 16384` | Read a single snapshot of recent Terminal output |
-| `terminal.close` | `threadId`, exact `terminalId`, `deleteHistory: false` | Close an inactive Observer Terminal |
 
 The Terminal helper returns a Terminal ID after submitting the command. Use `--read <terminalId>` with the same Thread, Launch Directory and project key to get JSON with recent `history`, `hasRunningSubprocess` and an optional `error`. Subprocess activity alone cannot confirm Runner initialization or successful delivery.
-
-The installed Terminal helper uses a stable Observer Terminal ID derived from the Recovery Thread. It refuses to open a second Terminal for the same Recovery Thread in the Supervisor. The Observer checks its containing Thread against the expected Supervisor ID before querying native state. For shutdown, the helper checks subprocess inactivity before closing and reconciles the exact Terminal against a fresh metadata snapshot. Missing or uncertain prior state does not prove termination.
 
 ## Interaction sequences
 
@@ -258,7 +257,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant N as Adapter or Observer
+    participant N as T3 Adapter
     participant T as Native T3
     participant S as Supervisor
     N->>T: t3_thread_send (queue, fresh clientRequestId)
@@ -275,37 +274,20 @@ sequenceDiagram
     end
 ```
 
-### Observe a Recovery Thread
+### Delegate a Recovery Task
 
 ```mermaid
 sequenceDiagram
     participant S as Supervisor
-    participant O as Observer
     participant T as Native T3
-    S->>O: Start in dedicated Terminal<br/>(Recovery threadId, initial runId)
-    O->>T: t3_thread_read (Supervisor), t3_project_read
-    O->>O: Verify Supervisor, checkout and repository
-    loop Every 5 seconds, 10 seconds after a query failure
-        O->>T: t3_thread_read (Recovery, activity)
-        break Thread missing or archived
-            O->>O: Log and exit without a wake
-        end
-        opt Initial Turn missing from recentRuns
-            O->>T: t3_thread_wait (initial runId, 250 ms)
-        end
-        alt Pending requests
-            O->>T: t3_pending_request (list)
-            T-->>O: User question IDs only
-            O->>T: Queue wake per new requestId<br/>Include runId only if activity links it
-        else Initial Turn settled and Thread quiescent
-            O->>T: t3_queue (list)
-            T-->>O: Empty queue
-            O->>T: t3_thread_read (confirm same settled Turn)
-            O->>T: Queue wake for initial and latest Turns, once per runId
-        end
-        opt Wake delivered
-            T-->>S: threadId, link or null, status and event ID
-            S->>T: Read Recovery Thread by ID
-        end
+    S->>T: delegate_task (async, read-only investigation instructions)
+    T-->>S: childThreadId and investigation taskId
+    T-->>S: Wake on investigation completion
+    S->>T: task_status (investigation taskId), if needed
+    opt Supervisor authorizes a Runner or environment repair
+        S->>T: t3_thread_send (same childThreadId, queue, repair instructions)
+        T-->>S: New repair taskId
+        T-->>S: Wake on repair completion
+        S->>T: task_status (repair taskId), if needed
     end
 ```
