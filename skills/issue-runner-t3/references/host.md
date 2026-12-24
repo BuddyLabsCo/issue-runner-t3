@@ -8,9 +8,9 @@
 
 ## Upgrade
 
-1. Check the latest `issue-runner-agent-t3` version, both global packages, CLI links, and the installed Skill against the latest bundle when available.
-2. Check the two MCP connections. Run `issue-runner-t3 auth status` against the current [T3 MCP URL](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#mcp-url). In a Supervisor provider session, check that [Core control MCP](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#core-control-mcp) is available as `issue-runner-mcp` and its command resolves to the installed Runner. Check each provider used for Supervisor sessions.
-3. If every check passes and the CLI and Skill are current, go to verification. Otherwise show the target version and planned actions, including any MCP repair. Require approval and confirmation that all Runner processes have stopped. Leave process inspection and termination to the operator.
-4. Uninstall global legacy `issue-runner-t3` if present. Install the approved exact version globally when needed, including after legacy removal or broken CLI links. Replace the invoked Skill with the bundled Skill.
-5. Repair the approved MCP gaps. If T3 authorization is invalid, run `issue-runner-t3 auth login` against the same endpoint. Use `t3_mcp_server_update` to add or repair the T3 agent registration for `issue-runner-mcp`, backed by `issue-runner-t3 mcp` or the [Windows stdio command](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#core-control-mcp). Reuse a working registration.
-6. Verify the CLI version, installed Skill, and T3 authorization. Call `issue-runner-mcp`'s read-only `listRuns` from each Supervisor provider, using a fresh session if it needs to load the updated registration. Stop on failure and report completed actions and blockers.
+Check [T3 MCP authorization](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#mcp-authorization) and the Supervisor's [`issue-runner-mcp` registration](https://github.com/BuddyLabsCo/issue-runner-t3/blob/main/README.md#core-control-mcp) during upgrade. Include needed repairs in the approval plan, then apply them and verify with `auth status` and `listRuns`.
+
+1. Check latest `issue-runner-agent-t3`, both global packages, CLI links and Skill against the installed latest bundle if available.
+2. If changes are needed, show version/actions. Require approval and confirmation all Runner processes stopped; do not inspect or terminate them.
+3. Uninstall global legacy `issue-runner-t3` if present; install approved exact version globally if needed, including after legacy removal or broken CLI links. Replace the invoked Skill with the bundled Skill.
+4. Stop on failure and report completed/failed actions.
