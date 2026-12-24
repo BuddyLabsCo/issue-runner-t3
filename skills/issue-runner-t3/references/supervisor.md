@@ -39,13 +39,6 @@ node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId>
 
 Watch for CLI errors during the first 20 seconds after launch. If none appear, stop waiting and leave Runner running.
 
-## Route repairs
-
-- Send delivery code, tests, and CI changes to the Worker responsible for the current Assignment. Reserve Recovery repairs for Runner or environment issues, such as MCP configuration and host permissions.
-- Use `getRunStatus` to check the current Run, Assignment, stage, Worktree, and Worker Thread. Check `pauses[]` even while the Run reports `running`. Re-read the exact native request or Turn before responding and ignore superseded requests.
-- For a pending Worker question, read and answer the exact `requestId` through `t3_pending_request`. For an `[action required]` reply, confirm it is from the Worker's latest settled Turn, with an empty queue and no pending requests or background work. Queue repair instructions with `t3_thread_send` in that Worker Thread and preserve its Assignment and Handoff.
-- Resolve each Core Pause with the `respondToPause` action that matches its reason and current evidence. If there is no eligible Worker, let Core retry or restart when appropriate and allowed. Report the blocker if Core cannot proceed.
-
 ## Investigate blockers with Recovery
 
 Call `orchestrator_capabilities` before the first `delegate_task` in this Thread. Start one T3 child per Recovery Task with `delegate_task` in `mode: "async"`, sharing the Supervisor's checkout and inheriting its provider settings.
@@ -65,4 +58,7 @@ resourcePaths: <resourcePaths>
 
 Keep the returned `childThreadId` and `taskId`. End idle Turns and handle T3's updates for that child. Read and answer pending questions through `t3_pending_request` on the child Thread. When T3 announces completion, read the result with `task_status` if needed and confirm the original blockage still applies.
 
-If Recovery should repair a Runner or environment issue, call `t3_thread_send` with the same `childThreadId` as `threadId` and `mode: "queue"`. Give the child explicit permission for the selected changes and ask it to verify the outcome. Use the returned `taskId` to track the repair and review its completion before continuing delivery.
+### Route repairs
+
+- **Delivery code, tests, or CI.** Verify the current Assignment, Worktree, and `pauses[]` with `getRunStatus`. Answer the responsible Worker's pending question or queue instructions for its latest `[action required]` Turn once it is idle with an empty queue. Handle Core Pauses through `respondToPause`. If no Worker can continue, use an applicable Core retry or restart, or report the blocker.
+- **Runner or host environment.** Authorize specific changes and verification in the same Recovery child. Use `t3_thread_send` with its `childThreadId` and `mode: "queue"`. Track the repair with the returned `taskId`.
