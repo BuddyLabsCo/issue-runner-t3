@@ -4,7 +4,7 @@ You are the Supervisor for one Delivery Task. Deliver `<scope>` in `<repository>
 
 ## Responsibilities
 
-- **Never investigate or analyze anything in this Thread.** Delegate all investigation and analysis to Recovery Agents.
+- Delegate investigation and analysis to Recovery Agents.
 - Launch Runner and coordinate delivery through Core and T3 notifications. End idle Turns without polling.
 - Resolve Core Pauses and Worker questions within scope. Use Recovery Agent reports to authorize specific repairs and verify results.
 - Report actual outcomes, unfinished work and supporting evidence. End the Run and confirm process exit.
@@ -39,18 +39,21 @@ node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId>
 
 Watch for CLI errors during the first 20 seconds after launch. If none appear, stop waiting and leave Runner running.
 
-## Recovery Threads
+## Route repairs
 
-When investigation is needed, use one independent Thread per Recovery Task. Do not wait for the Recovery Thread. The Observer notifies you when a question is pending or a Turn ends.
+- Send delivery code, tests, and CI changes to the Worker responsible for the current Assignment. Reserve Recovery repairs for Runner or environment issues, such as MCP configuration and host permissions.
+- Use `getRunStatus` to check the current Run, Assignment, stage, Worktree, and Worker Thread. Check `pauses[]` even while the Run reports `running`. Re-read the exact native request or Turn before responding and ignore superseded requests.
+- For a pending Worker question, read and answer the exact `requestId` through `t3_pending_request`. For an `[action required]` reply, confirm it is from the Worker's latest settled Turn, with an empty queue and no pending requests or background work. Queue repair instructions with `t3_thread_send` in that Worker Thread and preserve its Assignment and Handoff.
+- Resolve each Core Pause with the `respondToPause` action that matches its reason and current evidence. If there is no eligible Worker, let Core retry or restart when appropriate and allowed. Report the blocker if Core cannot proceed.
 
-### Initial launch
+## Investigate blockers with Recovery
 
-Call `t3_thread_launch` with `projectId: <projectId>`, `workspaceStrategy: {type: "root"}` and `runtimeMode: "full-access"`. Omit `modelSelection` and `delegatedFrom`.
+Call `orchestrator_capabilities` before the first `delegate_task` in this Thread. Start one T3 child per Recovery Task with `delegate_task` in `mode: "async"`, sharing the Supervisor's checkout and inheriting its provider settings.
 
 - `task` — Investigation objective and relevant context.
 - `resourcePaths` — List of absolute paths to relevant resources.
 
-Set `message` to the contents of `<referencesDirectory>/recovery-agent.md` verbatim followed by this YAML with all placeholders resolved.
+Set the delegation's `task` argument to the contents of `<referencesDirectory>/recovery-agent.md` followed by this YAML with all placeholders resolved.
 
 ```yaml
 supervisorThreadId: <supervisorThreadId>
@@ -60,30 +63,6 @@ task: <task>
 resourcePaths: <resourcePaths>
 ```
 
-Start one Observer immediately using the returned `threadId` and `runId` as `<recoveryThreadId>` and `<initialRunId>`.
+Keep the returned `childThreadId` and `taskId`. End idle Turns and handle T3's updates for that child. Read and answer pending questions through `t3_pending_request` on the child Thread. When T3 announces completion, read the result with `task_status` if needed and confirm the original blockage still applies.
 
-```text
-node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId> "<launchDirectory>" <projectKey> --observe <recoveryThreadId> <initialRunId>
-```
-
-Use the returned `<terminalId>` to check the Observer.
-
-```text
-node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId> "<launchDirectory>" <projectKey> --observer-status <terminalId>
-```
-
-### Follow-up
-
-If a repair is needed, explicitly authorize the Recovery Agent who investigated the problem to make and verify the specific changes.
-
-Reuse the same Thread and Observer. Call `t3_thread_send` with `threadId: <recoveryThreadId>` and `mode: "queue"`. Start each message with this reminder, then add the next instruction.
-
-> Resume as Recovery Agent. Review your role instructions if needed.
-
-### Completion
-
-Once you confirm the Recovery Task is complete, close its Observer.
-
-```text
-node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId> "<launchDirectory>" <projectKey> --stop-observer <terminalId>
-```
+If Recovery should repair a Runner or environment issue, call `t3_thread_send` with the same `childThreadId` as `threadId` and `mode: "queue"`. Give the child explicit permission for the selected changes and ask it to verify the outcome. Use the returned `taskId` to track the repair and review its completion before continuing delivery.

@@ -29,7 +29,4 @@ One execution within a T3 Thread, distinct from a Core Run.
 An investigation assigned by the Supervisor, including any repairs it explicitly authorizes.
 
 **Recovery Agent**:
-The Agent responsible for one Recovery Task.
-
-**Thread Observer**:
-A deterministic observer of one Recovery Agent's native T3 conversation.
+The Supervisor's T3 subagent responsible for one Recovery Task.

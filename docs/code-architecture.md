@@ -10,7 +10,6 @@ This map describes where code belongs. The [Core integration contract](https://g
 |   |-- cli.ts                 # Executable and Core integration
 |   |-- adapter.ts             # Native T3 Platform Adapter
 |   |-- model-selection.ts     # Worker profile command parsing
-|   |-- observer.ts            # Independent Recovery Thread observation
 |   |-- native-thread.ts       # Shared native Thread queries and validation
 |   |-- authorization.ts       # MCP transport and authorization checks
 |   |-- credentials.ts         # Endpoint and credential storage
@@ -32,17 +31,16 @@ This map describes where code belongs. The [Core integration contract](https://g
 
 | Owner | Responsibility |
 | --- | --- |
-| `src/cli.ts` | Handle T3 authorization and Observer commands. Delegate all other commands to Core's public `runCli`, including shared stdio MCP without a per-Run Adapter. |
+| `src/cli.ts` | Handle T3 authorization. Delegate other commands to Core's public `runCli`, including the shared stdio MCP server. |
 | `src/adapter.ts` | Implement Core's Platform Adapter contract. Own Session handles, Project and Thread identity, start/resume mapping, message delivery and archival. Initialize T3 authorization and native context only for a Run. |
 | `src/model-selection.ts` | Parse typed Worker start commands for the Adapter. |
-| `src/observer.ts` | Poll one Recovery Thread independently of Runner and notify its Supervisor. |
-| `src/native-thread.ts` | Share Thread identity, readiness, queue queries and receipt validation between the Adapter and Observer. |
+| `src/native-thread.ts` | Query native Threads and validate identity, readiness, and receipts for the Adapter. |
 | `src/authorization.ts` | Connect to the MCP endpoint, make authenticated tool calls, validate authorization and handle cancellation, timeouts and rejections. |
 | `src/credentials.ts` | Normalize endpoint URLs, store credentials privately per endpoint, and enforce token expiry and granted scope. |
 | `src/oauth.ts` | Implement OAuth client registration, PKCE, browser authorization, loopback callback and token exchange. Pass the resulting credential to the credential store. |
-| `templates/` | Ship notification templates for the Adapter and Observer with the CLI. Keep `skills/` dedicated to files used by the Skill. |
-| `skills/issue-runner-t3/` | Route explicit commands to `references/manual.md` and AI-initiated delivery to `references/automatic.md`. Both use `references/run.md` to launch a Supervisor with the profile in `references/supervisor.md`. |
-| `skills/issue-runner-t3/scripts/launch-terminal.mjs` | Operate Runner and Observer Terminals through T3 Terminal RPC. |
+| `templates/` | Ship Adapter notification templates with the CLI. |
+| `skills/issue-runner-t3/` | Route manual commands and automatic delivery. Define Supervisor instructions for Worker interventions and T3 Recovery delegation. |
+| `skills/issue-runner-t3/scripts/launch-terminal.mjs` | Launch Runner and read its Terminal through T3 Terminal RPC. |
 | `scripts/release/` | Prepare release proposals, validate packed artifacts, publish releases and recover incomplete publication stages. GitHub Actions supplies event identity and credentials. |
 | `test/` | Verify installed CLI behavior, the adapter contract and Skill helpers. Keep simulated external interfaces under `fixtures/`. |
 | `test/release/` | Verify workflow configuration and release-script behavior using disposable Git repositories and GitHub/npm substitutes in `test/fixtures/`. |

@@ -1,18 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 
 const positiveInteger = (value) =>
   /^[1-9]\d*$/.test(value ?? "") && Number.isSafeInteger(Number(value));
 
 const safeId = (value) => /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value ?? "");
-const observerTerminalId = (threadId) =>
-  "issue-runner-observer-" +
-  createHash("sha256").update(threadId).digest("hex");
 
 function runnerCommand(projectKey, args) {
   const noMerge = args.at(-1) === "--no-auto-merge";
@@ -140,21 +136,6 @@ async function terminalMetadata(socket, identity) {
   return terminal;
 }
 
-async function observerStatus(socket, identity) {
-  const terminal = await terminalMetadata(socket, identity);
-  if (!terminal) return { ...identity, status: "absent" };
-  if (
-    !["starting", "running", "exited", "error"].includes(terminal.status) ||
-    (terminal.hasRunningSubprocess && terminal.status !== "running")
-  )
-    throw new Error("Invalid Terminal status.");
-  return {
-    ...identity,
-    status: terminal.status,
-    hasRunningSubprocess: terminal.hasRunningSubprocess,
-  };
-}
-
 async function readTerminal(socket, identity) {
   const terminal = await terminalMetadata(socket, identity);
   if (!terminal)
@@ -178,70 +159,11 @@ async function readTerminal(socket, identity) {
   );
 }
 
-async function stopObserver(socket, identity) {
-  let status = await observerStatus(socket, identity);
-  if (status.status === "absent" || status.status === "starting")
-    throw new Error(
-      "Observer termination is unconfirmed. Reconcile the exact Terminal before restarting.",
-    );
-  if (status.hasRunningSubprocess) {
-    await rpc(socket, "interrupt", "terminal.write", {
-      ...identity,
-      data: "\x03",
-    });
-    const deadline = Date.now() + 10_000;
-    do {
-      await delay(250);
-      status = await observerStatus(socket, identity);
-    } while (status.hasRunningSubprocess && Date.now() < deadline);
-    if (
-      status.status === "absent" ||
-      status.hasRunningSubprocess ||
-      status.status === "starting"
-    )
-      throw new Error(
-        "Observer termination is unconfirmed. Reconcile the exact Terminal before restarting.",
-      );
-  }
-  await rpc(socket, "close", "terminal.close", {
-    ...identity,
-    deleteHistory: false,
-  });
-  if (await terminalMetadata(socket, identity))
-    throw new Error("Observer Terminal closure is unconfirmed.");
-  console.log(JSON.stringify({ ...identity, status: "closed" }));
-}
-
-function terminalOperation(threadId, projectKey, selector) {
-  const [action, target, runId, ...extra] = selector;
+function terminalOperation(projectKey, selector) {
+  const [action, target] = selector;
   if (action === "--read") {
     if (selector.length !== 2 || !safeId(target))
       throw new Error("Supply the exact Terminal ID.");
-    return { action, terminalId: target };
-  }
-  if (action === "--observe") {
-    const runPrefix = `run:thread:${encodeURIComponent(target)}:ordinal:`;
-    const validRunId =
-      safeId(runId) ||
-      (/^mcp:[^:]+$/.test(target) &&
-        runId?.startsWith(runPrefix) &&
-        positiveInteger(runId.slice(runPrefix.length)));
-    if (!safeId(target) || target === threadId || !validRunId || extra.length)
-      throw new Error(
-        "Supply exact Recovery Thread and initial Native Turn IDs.",
-      );
-    return {
-      action,
-      terminalId: observerTerminalId(target),
-      command: `issue-runner-t3 observe --project ${projectKey} --thread ${target} --run ${runId} --supervisor ${threadId}`,
-    };
-  }
-  if (["--observer-status", "--stop-observer"].includes(action)) {
-    if (
-      selector.length !== 2 ||
-      !/^issue-runner-observer-[a-f0-9]{64}$/.test(target ?? "")
-    )
-      throw new Error("Supply the exact Observer Terminal ID.");
     return { action, terminalId: target };
   }
   return {
@@ -253,21 +175,6 @@ function terminalOperation(threadId, projectKey, selector) {
 async function operateTerminal(socket, identity, { action, command, cwd }) {
   const { threadId, terminalId } = identity;
   if (action === "--read") return readTerminal(socket, identity);
-  if (action === "--observer-status") {
-    console.log(JSON.stringify(await observerStatus(socket, identity)));
-    return;
-  }
-  if (action === "--stop-observer") {
-    await stopObserver(socket, identity);
-    return;
-  }
-  if (action === "--observe") {
-    console.log(`Observer Terminal ${terminalId}`);
-    if (await terminalMetadata(socket, identity))
-      throw new Error(
-        "Observer Terminal already exists. Reconcile it before restarting.",
-      );
-  }
   const opened = await rpc(socket, "1", "terminal.open", {
     threadId,
     terminalId,
@@ -289,12 +196,10 @@ async function operateTerminal(socket, identity, { action, command, cwd }) {
     });
   } catch {
     throw new Error(
-      `${action ? "Observer" : "Runner"} command was not acknowledged. Inspect the terminal before retrying (${terminalId}).`,
+      `Runner command was not acknowledged. Inspect the terminal before retrying (${terminalId}).`,
     );
   }
-  console.log(
-    `${action ? "Observer" : "Runner"} command sent to T3 terminal ${terminalId}.`,
-  );
+  console.log(`Runner command sent to T3 terminal ${terminalId}.`);
 }
 
 async function main() {
@@ -302,7 +207,7 @@ async function main() {
     process.argv.slice(2);
   if (!safeId(threadId) || !launchDirectory || !isAbsolute(launchDirectory)) {
     throw new Error(
-      "Usage: launch-terminal.mjs <threadId> <launchDirectory> <projectKey> <selector | --read terminalId | --observe threadId runId | --observer-status terminalId | --stop-observer terminalId>",
+      "Usage: launch-terminal.mjs <threadId> <launchDirectory> <projectKey> <selector | --read terminalId>",
     );
   }
   if (
@@ -311,7 +216,6 @@ async function main() {
   )
     throw new Error("Invalid Project key.");
   const { action, command, terminalId } = terminalOperation(
-    threadId,
     projectKey,
     selector,
   );
@@ -362,8 +266,8 @@ async function main() {
       "auth",
       "session",
       "issue",
-      ...(action === "--read" ? [] : ["--scope", "terminal:operate"]),
-      ...(action ? ["--scope", "terminal:read"] : []),
+      "--scope",
+      action === "--read" ? "terminal:read" : "terminal:operate",
       "--ttl",
       "5m",
       "--token-only",
