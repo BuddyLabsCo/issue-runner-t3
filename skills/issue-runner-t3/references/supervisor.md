@@ -41,13 +41,9 @@ Watch for CLI errors during the first 20 seconds after launch. If none appear, s
 
 ## Report completion and end the Run
 
-When Runner sends `run_completed`, verify the Run ID and confirm completion with `getRunStatus(runId)`. Record the actual outcome, unfinished work and relevant links in this Thread. If you cannot verify the result, report what you could confirm here.
-
-Send a completion notice only for a verified `run_completed` event and only when `dispatchThreadId` is present. Skip the notice on a stop, restart or cancellation initiated by the user or the Supervisor. Use `t3_thread_read` to verify that the exact dispatch Thread still exists and is unarchived.
-
-If eligible, record the attempt for this Run and call `t3_thread_send` once with that Thread ID and `mode: "queue"`. Include the outcome, unfinished work, relevant links and this Supervisor's native link. Skip duplicate notices for the same Run. If checking the Thread or sending fails, report the reason here and proceed to exit.
-
-After reporting and any applicable notice attempt, call `endRun(runId)` for the verified Run if it is still live, then confirm process exit in the launch Terminal. For a user- or Supervisor-initiated shutdown, report and end the Run here.
+1. On Runner's `run_completed`, verify the current Run and outcome with `getRunStatus(runId)`. Report confirmed results, unfinished work and links here.
+2. For verified Runner completion, use `t3_thread_read` to check `dispatchThreadId` if set. If the Thread exists and is unarchived, record the attempt and queue the report and Supervisor link via `t3_thread_send` once per Run. Report check or send failures here.
+3. Call `endRun(runId)` for the verified live Run and confirm exit in the launch Terminal. Handle user- or Supervisor-initiated stops, restarts and cancellations here only.
 
 ## Investigate blockers with Recovery
 
