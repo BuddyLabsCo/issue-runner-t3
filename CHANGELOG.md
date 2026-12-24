@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.1
+
+- feat: [issue-132] route Supervisors and report completion (#133)
+- feat: [issue-129] run Recovery as a Supervisor subagent (#130)
+
 ## 2.0.0
 
 - fix: [issue-127] align Worker model options with the T3 CLI (#128)
