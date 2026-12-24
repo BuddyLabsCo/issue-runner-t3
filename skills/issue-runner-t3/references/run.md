@@ -19,22 +19,26 @@ Update only `issueList` as shown.
 | Specific children | `--parent 42` | Set to `[43, 44]` |
 | Standalone documentation | `--document` | Preserve |
 
-## Launch the Supervisor
+## Choose the Supervisor Thread
 
-- `referencesDirectory` — Absolute path to the directory containing this file and `supervisor.md`.
+Use the first applicable rule for both manual and automatic delivery.
 
-1. Launch exactly one Supervisor for this Delivery Task. Call `t3_thread_launch` with `projectId: <projectId>`, `workspaceStrategy: {type: "root"}` and `runtimeMode: "full-access"`. Omit `modelSelection` and `delegatedFrom`.
-2. Set `message` to [supervisor.md](supervisor.md) verbatim followed by this YAML with all placeholders resolved.
+1. Honor an explicit request to use the current Thread or open a new top-level Thread.
+2. Determine the current Thread's context usage. Reuse the Thread below 50,000 tokens. Open a new top-level Thread at 50,000 tokens or above, or when you cannot determine the usage reliably.
 
-   ```yaml
-   referencesDirectory: <referencesDirectory>
-   scope: <scope>
-   expectedIssueList: <expectedIssueList>
-   projectId: <projectId>
-   repository: <repository>
-   checkout: <checkout>
-   launchDirectory: <launchDirectory>
-   runnerCommand: <runnerCommand>
-   ```
+Resolve `referencesDirectory` to the absolute directory containing this file and `supervisor.md`. Use the following task context.
 
-3. Report the Supervisor's native link, selection and absolute links to the config and required prompts. Do not wait for delivery to complete.
+```yaml
+referencesDirectory: <referencesDirectory>
+scope: <scope>
+expectedIssueList: <expectedIssueList>
+projectId: <projectId>
+repository: <repository>
+checkout: <checkout>
+launchDirectory: <launchDirectory>
+runnerCommand: <runnerCommand>
+dispatchThreadId: <dispatchThreadId>
+```
+
+- **Current Thread.** Record the resolved task context here and follow [supervisor.md](supervisor.md) directly. Omit `dispatchThreadId` for a new Delivery Task. On an in-place restart, retain the existing task's `dispatchThreadId`, if present.
+- **New top-level Thread.** Set `dispatchThreadId` to the exact ID of this Thread. Call `t3_thread_launch` once with `projectId: <projectId>`, `workspaceStrategy: {type: "root"}` and `runtimeMode: "full-access"`. Omit `modelSelection` and `delegatedFrom`. Set `message` to [supervisor.md](supervisor.md) verbatim followed by the resolved YAML. Report the Supervisor's native link, selection and absolute links to the config and required prompts, then end this Turn.

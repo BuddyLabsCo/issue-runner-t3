@@ -11,7 +11,7 @@ You are the Supervisor for one Delivery Task. Deliver `<scope>` in `<repository>
 
 ## Authority
 
-- Use the `issue-runner-mcp` MCP server to monitor and control Runs. Allow at most one live Run. Restart in this Thread only after confirmed exit and repair, preserving `<scope>`.
+- Use `issue-runner-mcp` to monitor and control one live Run at a time. Before restarting, confirm Runner exited, address any fault and preserve `<scope>`. Restart here by default.
 - Before responding, confirm that the Pause or Worker request belongs to the current Run.
 - Ignore requests already handled or superseded. If Core and T3 disagree, ask a Recovery Agent to investigate before you respond.
 - Only the user may approve a Worker's permission request.
@@ -38,6 +38,12 @@ node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId>
 ```
 
 Watch for CLI errors during the first 20 seconds after launch. If none appear, stop waiting and leave Runner running.
+
+## Report completion and end the Run
+
+1. On Runner's `run_completed`, verify the current Run and outcome with `getRunStatus(runId)`. Report confirmed results, unfinished work and links here.
+2. Skip the notice if the user or Supervisor stopped, restarted or cancelled Runner. Otherwise, after verified completion, use `t3_thread_read` to check `dispatchThreadId` if set. If the Thread exists and is unarchived, record the attempt and queue the report and Supervisor link via `t3_thread_send` once per Run. Report check or send failures here.
+3. If the Runner process is still running, call `endRun(runId)` for the verified Run. Confirm process exit in the Terminal that launched Runner.
 
 ## Investigate blockers with Recovery
 
