@@ -41,24 +41,24 @@ Watch for CLI errors during the first 20 seconds after launch. If none appear, s
 
 ## Investigate blockers with Recovery
 
-Call `orchestrator_capabilities` before the first `delegate_task` in this Thread. Start one T3 child per Recovery Task with `delegate_task` in `mode: "async"`, sharing the Supervisor's checkout and inheriting its provider settings.
+### Investigate
 
-- `task` — Investigation objective and relevant context.
-- `resourcePaths` — List of absolute paths to relevant resources.
+1. Start a read-only investigation with `delegate_task` in `mode: "async"`. Call `orchestrator_capabilities` before the first delegation and inherit the Supervisor's checkout and provider settings.
+2. Pass `<referencesDirectory>/recovery-agent.md` followed by the YAML below as the delegation's `task`. Fill in the investigation objective, relevant context, and absolute resource paths.
 
-Set the delegation's `task` argument to the contents of `<referencesDirectory>/recovery-agent.md` followed by this YAML with all placeholders resolved.
+   ```yaml
+   supervisorThreadId: <supervisorThreadId>
+   projectId: <projectId>
+   checkout: <checkout>
+   task: <task>
+   resourcePaths: <resourcePaths>
+   ```
 
-```yaml
-supervisorThreadId: <supervisorThreadId>
-projectId: <projectId>
-checkout: <checkout>
-task: <task>
-resourcePaths: <resourcePaths>
-```
+3. Keep the returned `childThreadId` and `taskId`. End idle Turns and let T3 notify you. Answer pending questions through `t3_pending_request` in the child Thread. Read the completed report with `task_status` if needed.
 
-Keep the returned `childThreadId` and `taskId`. End idle Turns and handle T3's updates for that child. Read and answer pending questions through `t3_pending_request` on the child Thread. When T3 announces completion, read the result with `task_status` if needed and confirm the original blockage still applies.
+### Repair
 
-### Route repairs
+Review the investigation report and confirm the blocker still needs a repair.
 
+- **Runner or host environment.** Send the specific repair authorization and verification steps to the same Recovery child. Call `t3_thread_send` with `threadId` set to its `childThreadId` and `mode: "queue"`. Track the returned `taskId` and review the result before continuing delivery.
 - **Delivery code, tests, or CI.** Verify the current Assignment, Worktree, and `pauses[]` with `getRunStatus`. Answer the responsible Worker's pending question or queue instructions for its latest `[action required]` Turn once it is idle with an empty queue. Handle Core Pauses through `respondToPause`. If no Worker can continue, use an applicable Core retry or restart, or report the blocker.
-- **Runner or host environment.** Authorize specific changes and verification in the same Recovery child. Use `t3_thread_send` with its `childThreadId` and `mode: "queue"`. Track the repair with the returned `taskId`.
