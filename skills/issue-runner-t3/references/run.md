@@ -1,7 +1,5 @@
 # Deliver a task
 
-For a restart, recover the existing Delivery Task and its original selection. Confirm that the previous Runner process exited and address any fault before starting a replacement. Carry the same scope, command and configuration checks into the Supervisor selection below.
-
 ## Prepare delivery
 
 Require Full Access and resolve the [Project parameters](project.md). Verify `<launchDirectory>/<projectKey>/config.yaml` matches `<repository>`, `<checkout>` and the effective `<mcpUrl>`. Stop on mismatch or missing config or required prompts.
