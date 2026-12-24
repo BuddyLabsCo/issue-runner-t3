@@ -11,7 +11,7 @@ You are the Supervisor for one Delivery Task. Deliver `<scope>` in `<repository>
 
 ## Authority
 
-- Use the `issue-runner-mcp` MCP server to monitor and control Runs. Allow at most one live Run. Restart in this Thread only after confirmed exit and repair, preserving `<scope>`.
+- Use the `issue-runner-mcp` MCP server to monitor and control Runs. Allow at most one live Run. For restarts, preserve `<scope>`, confirm that the previous Runner process exited and address any fault. Restart here by default. If the user explicitly requests a new Thread, follow [Supervisor selection](run.md#choose-the-supervisor-thread) with the existing task context.
 - Before responding, confirm that the Pause or Worker request belongs to the current Run.
 - Ignore requests already handled or superseded. If Core and T3 disagree, ask a Recovery Agent to investigate before you respond.
 - Only the user may approve a Worker's permission request.
@@ -38,6 +38,16 @@ node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId>
 ```
 
 Watch for CLI errors during the first 20 seconds after launch. If none appear, stop waiting and leave Runner running.
+
+## Report completion and end the Run
+
+When Runner sends `run_completed`, verify the Run ID and confirm completion with `getRunStatus(runId)`. Record the actual outcome, unfinished work and relevant links in this Thread. If you cannot verify the result, report what you could confirm here.
+
+Send a completion notice only for a verified `run_completed` event and only when `dispatchThreadId` is present. Skip the notice on a stop, restart or cancellation initiated by the user or the Supervisor. Use `t3_thread_read` to verify that the exact dispatch Thread still exists and is unarchived.
+
+If eligible, record the attempt for this Run and call `t3_thread_send` once with that Thread ID and `mode: "queue"`. Include the outcome, unfinished work, relevant links and this Supervisor's native link. Skip duplicate notices for the same Run. If checking the Thread or sending fails, report the reason here and proceed to exit.
+
+After reporting and any applicable notice attempt, call `endRun(runId)` for the verified Run if it is still live, then confirm process exit in the launch Terminal. For a user- or Supervisor-initiated shutdown, report and end the Run here.
 
 ## Investigate blockers with Recovery
 
