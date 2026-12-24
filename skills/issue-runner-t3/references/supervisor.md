@@ -62,3 +62,4 @@ Review the investigation report and confirm the blocker still needs a repair.
 
 - **Runner or host environment.** Send the specific repair authorization and verification steps to the same Recovery child. Call `t3_thread_send` with `threadId` set to its `childThreadId` and `mode: "queue"`. Track the returned `taskId` and review the result before continuing delivery.
 - **Delivery code, tests, or CI.** Verify the current Assignment, Worktree, and `pauses[]` with `getRunStatus`. Answer the responsible Worker's pending question or queue instructions for its latest `[action required]` Turn once it is idle with an empty queue. Handle Core Pauses through `respondToPause`. If no Worker can continue, use an applicable Core retry or restart, or report the blocker.
+- **User decision.** If only the user can unblock delivery, state the blocker and ask for the specific decision.
