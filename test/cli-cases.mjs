@@ -2093,7 +2093,7 @@ async function installedWorkerDelivery({
         control: (process) => {
           child = process;
         },
-        timeout: intervention ? 150_000 : 90_000,
+        timeout: intervention ? 150_000 : 120_000,
         env: {
           T3CODE_THREAD_ID: "launcher",
           NODE_OPTIONS: `--import=${new URL("./fixtures/core-command-preload.mjs", import.meta.url).href}`,
@@ -2106,7 +2106,7 @@ async function installedWorkerDelivery({
     if (resume) {
       // Wait until the first receipt is recorded in the actual Core checkpoint.
       const recoveryDirectory = join(launch, "demo", "recovery");
-      const deadline = Date.now() + 20_000;
+      const deadline = Date.now() + 60_000;
       let checkpoint;
       while (Date.now() < deadline) {
         if (sends === 1 && existsSync(recoveryDirectory)) {
@@ -2128,7 +2128,11 @@ async function installedWorkerDelivery({
             }
           }
         }
-        await new Promise((r) => setTimeout(r, 100));
+        const early = await Promise.race([
+          run,
+          new Promise((r) => setTimeout(r, 100)),
+        ]);
+        assert.equal(early, undefined, early?.output);
       }
       assert.ok(checkpoint, readFileSync(log, "utf8"));
       assert.equal(checkpoint.roles.implement.sessionid, "worker");
@@ -2276,7 +2280,7 @@ async function installedWorkerDelivery({
     let actedPoll = 0,
       handoffWritten = false;
     // Intervention requires several additional polls, each with Windows ACL checks.
-    const deadline = Date.now() + (intervention ? 120_000 : 60_000);
+    const deadline = Date.now() + (intervention ? 120_000 : 90_000);
     while (Date.now() < deadline) {
       const early = await Promise.race([
         run,

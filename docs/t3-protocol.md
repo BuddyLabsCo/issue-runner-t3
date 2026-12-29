@@ -37,12 +37,14 @@ Native interfaces used by Runner with [T3 Code](https://github.com/pingdotgg/t3c
 | `t3 thread show` | Current thread ID | Verify local thread |
 | `t3 auth session issue` | `terminal:read` for `--read`, `terminal:operate` for Runner launch, TTL 5m | Terminal session credential |
 | `POST /api/auth/websocket-ticket/rpc` | Bearer credential | WebSocket ticket |
-| `terminal.open` | `threadId`, new `terminalId`, `cwd`, `stopOnSettle: false` | Open Runner Terminal |
-| `terminal.write` | `threadId`, `terminalId`, command plus Enter | Start Runner |
+| `terminal.open` | `threadId`, new `terminalId`, `cwd`, `stopOnSettle: false` | Open Runner Terminal (Linux and Windows) |
+| `terminal.attach` | `threadId`, new `terminalId`, `cwd`, `stopOnSettle: false`, `maxHistoryBytes: 16384` | Open Runner Terminal and stream lifecycle events (macOS) |
+| `terminal.write` | `threadId`, `terminalId`, command plus Enter; `expectedPid` on macOS | Start Runner |
+| `terminal.close` | `threadId`, `terminalId`, `deleteHistory: true` | Close a Terminal that exited before Runner started (macOS retry) |
 | `subscribeTerminalMetadata` | Empty payload, initial correlated stream snapshot | Check the exact Terminal and subprocess without opening it |
 | `terminal.observe` | `threadId`, `terminalId`, `maxHistoryBytes: 16384` | Read a single snapshot of recent Terminal output |
 
-The Terminal helper returns a Terminal ID after submitting the command. Use `--read <terminalId>` with the same Thread, Launch Directory and project key to get JSON with recent `history`, `hasRunningSubprocess` and an optional `error`. Subprocess activity alone cannot confirm Runner initialization or successful delivery.
+The Terminal helper returns a Terminal ID after submitting the command. On macOS it attaches, waits for shell readiness (bracketed paste or a quiet idle fallback), writes with `expectedPid`, and requires the Terminal to stay running for 500 ms. If the shell exits before the command is written, it retries once with a fresh Terminal ID. Use `--read <terminalId>` with the same Thread, Launch Directory and project key to get JSON with recent `history`, `status`, `exitCode`, `exitSignal`, `hasRunningSubprocess` and an optional `error`. Treat `status` other than `running` as an immediate launch failure; subprocess activity alone cannot confirm Runner initialization or successful delivery.
 
 ## Interaction sequences
 
