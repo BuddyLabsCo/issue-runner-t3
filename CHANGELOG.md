@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2
+
+- fix: [issue-134] wait for shell readiness and report terminal lifecycle (#135)
+
 ## 2.0.1
 
 - feat: [issue-132] route Supervisors and report completion (#133)
