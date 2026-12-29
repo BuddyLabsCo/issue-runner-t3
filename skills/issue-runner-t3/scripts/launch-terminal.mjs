@@ -5,10 +5,36 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
+const BRACKETED_PASTE_ON = "\x1b[?2004h";
+const BRACKETED_PASTE_OFF = "\x1b[?2004l";
+const QUIET_FALLBACK_MS = 3_000;
+const READINESS_CAP_MS = 10_000;
+const POST_WRITE_LIVENESS_MS = 500;
+
 const positiveInteger = (value) =>
   /^[1-9]\d*$/.test(value ?? "") && Number.isSafeInteger(Number(value));
 
+const positivePid = (value) =>
+  Number.isInteger(value) && value > 0 ? value : null;
+
 const safeId = (value) => /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value ?? "");
+
+function lineEditorReading(text, previous) {
+  const on = text.lastIndexOf(BRACKETED_PASTE_ON);
+  const off = text.lastIndexOf(BRACKETED_PASTE_OFF);
+  return on === off ? previous : on > off;
+}
+
+function terminalFailure(terminalId, failure, phase) {
+  const details = [
+    `terminal ${terminalId}`,
+    `status ${failure.status}`,
+    `exitCode ${failure.exitCode ?? "null"}`,
+    `exitSignal ${failure.exitSignal ?? "null"}`,
+  ];
+  if (failure.error) details.push(`error ${failure.error}`);
+  return `Runner ${phase}: ${details.join(", ")}.`;
+}
 
 function runnerCommand(projectKey, args) {
   const noMerge = args.at(-1) === "--no-auto-merge";
@@ -150,9 +176,24 @@ async function readTerminal(socket, identity) {
     typeof snapshot.history !== "string"
   )
     throw new Error("Invalid or inconsistent Terminal snapshot.");
+  const status =
+    typeof snapshot.status === "string"
+      ? snapshot.status
+      : (terminal.status ?? null);
+  const exitCode =
+    snapshot.exitCode !== undefined
+      ? snapshot.exitCode
+      : (terminal.exitCode ?? null);
+  const exitSignal =
+    snapshot.exitSignal !== undefined
+      ? snapshot.exitSignal
+      : (terminal.exitSignal ?? null);
   console.log(
     JSON.stringify({
       history: stripVTControlCharacters(snapshot.history),
+      status,
+      exitCode,
+      exitSignal,
       hasRunningSubprocess: terminal.hasRunningSubprocess,
       error: snapshot.error,
     }),
@@ -172,9 +213,332 @@ function terminalOperation(projectKey, selector) {
   };
 }
 
+function createTerminalAttach(socket, identity, cwd) {
+  const requestId = randomUUID();
+  const state = {
+    snapshot: null,
+    pid: null,
+    reading: false,
+    carry: "",
+    busy: false,
+    failure: null,
+    fatal: null,
+    ended: false,
+  };
+  const listeners = new Set();
+  const emit = (kind) => {
+    for (const listener of [...listeners]) listener(kind);
+  };
+  const apply = (value) => {
+    if (!value || typeof value !== "object") return;
+    if (value.type === "snapshot") {
+      const snapshot = value.snapshot;
+      if (
+        snapshot?.threadId !== identity.threadId ||
+        snapshot.terminalId !== identity.terminalId ||
+        typeof snapshot.cwd !== "string" ||
+        realpathSync(snapshot.cwd) !== cwd
+      ) {
+        state.fatal = "T3 did not open the expected terminal.";
+        return "fatal";
+      }
+      state.snapshot = snapshot;
+      state.pid = positivePid(snapshot.pid);
+      if (snapshot.status !== "running") {
+        if (snapshot.status === "exited" || snapshot.status === "error") {
+          state.failure = {
+            status: snapshot.status,
+            exitCode: snapshot.exitCode ?? null,
+            exitSignal: snapshot.exitSignal ?? null,
+            ...(snapshot.error ? { error: snapshot.error } : {}),
+          };
+          return "failure";
+        }
+        state.fatal = "T3 did not open the expected terminal.";
+        return "fatal";
+      }
+      if (typeof snapshot.history === "string") {
+        state.reading = lineEditorReading(snapshot.history, false);
+        state.carry = snapshot.history.slice(-(BRACKETED_PASTE_ON.length - 1));
+      }
+      return "snapshot";
+    }
+    if (value.type === "output") {
+      if (typeof value.data !== "string") return;
+      const text = state.carry + value.data;
+      state.carry = text.slice(-(BRACKETED_PASTE_ON.length - 1));
+      state.reading = lineEditorReading(text, state.reading);
+      return "output";
+    }
+    if (value.type === "activity") {
+      if (typeof value.hasRunningSubprocess !== "boolean") return;
+      state.busy = value.hasRunningSubprocess;
+      return "activity";
+    }
+    if (value.type === "exited") {
+      state.failure = {
+        status: "exited",
+        exitCode: value.exitCode ?? null,
+        exitSignal: value.exitSignal ?? null,
+      };
+      return "failure";
+    }
+    if (value.type === "closed") {
+      state.failure = { status: "closed", exitCode: null, exitSignal: null };
+      return "failure";
+    }
+    if (value.type === "error") {
+      state.failure = {
+        status: "error",
+        exitCode: null,
+        exitSignal: null,
+        ...(value.message ? { error: value.message } : {}),
+      };
+      return "failure";
+    }
+  };
+  const abort = new AbortController();
+  const listenerOptions = { signal: abort.signal };
+  socket.addEventListener(
+    "message",
+    (event) => {
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        state.fatal ??= "T3 sent an invalid Terminal event.";
+        emit("fatal");
+        return;
+      }
+      if (message?.requestId !== requestId) return;
+      const kinds = new Set();
+      if (message._tag === "Chunk") {
+        for (const value of message.values ?? []) {
+          const kind = apply(value);
+          if (kind) kinds.add(kind);
+        }
+      } else if (message._tag === "Exit" && !state.ended) {
+        state.ended = true;
+        if (!state.failure && !state.fatal) {
+          state.failure = {
+            status: "closed",
+            exitCode: null,
+            exitSignal: null,
+          };
+          kinds.add("failure");
+        }
+      }
+      for (const kind of kinds) emit(kind);
+    },
+    listenerOptions,
+  );
+  const disconnected = () => {
+    if (state.ended) return;
+    state.ended = true;
+    if (!state.failure && !state.fatal)
+      state.fatal = "T3 WebSocket closed during terminal launch.";
+    emit("fatal");
+  };
+  socket.addEventListener("error", disconnected, listenerOptions);
+  socket.addEventListener("close", disconnected, listenerOptions);
+  let interrupted = false;
+  try {
+    socket.send(
+      JSON.stringify({
+        _tag: "Request",
+        id: requestId,
+        tag: "terminal.attach",
+        payload: {
+          ...identity,
+          cwd,
+          stopOnSettle: false,
+          maxHistoryBytes: 16384,
+        },
+        headers: [],
+      }),
+    );
+  } catch {
+    state.fatal = "T3 did not acknowledge terminal attach.";
+    state.ended = true;
+  }
+  return {
+    state,
+    onEvent(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    interrupt() {
+      if (interrupted) return;
+      interrupted = true;
+      try {
+        socket.send(JSON.stringify({ _tag: "Interrupt", requestId }));
+      } catch {
+        // The socket may already be closed; keep the original outcome.
+      }
+    },
+    dispose() {
+      abort.abort();
+      listeners.clear();
+    },
+  };
+}
+
+function waitForSnapshot(attach) {
+  const { state } = attach;
+  if (state.snapshot || state.failure || state.fatal || state.ended)
+    return Promise.resolve();
+  return new Promise((resolve) => {
+    let timer;
+    const finish = () => {
+      clearTimeout(timer);
+      off();
+      resolve();
+    };
+    const off = attach.onEvent((kind) => {
+      if (kind === "snapshot" || kind === "failure" || kind === "fatal")
+        finish();
+    });
+    timer = setTimeout(() => {
+      if (!state.snapshot && !state.failure && !state.fatal) {
+        state.fatal = "T3 did not acknowledge terminal attach.";
+        state.ended = true;
+      }
+      finish();
+    }, 10_000);
+  });
+}
+
+function waitForReadiness(attach) {
+  const { state } = attach;
+  if (state.failure || state.fatal || state.reading) return Promise.resolve();
+  return new Promise((resolve) => {
+    let quietTimer;
+    let capTimer;
+    const finish = () => {
+      clearTimeout(quietTimer);
+      clearTimeout(capTimer);
+      off();
+      resolve();
+    };
+    const armQuiet = () => {
+      clearTimeout(quietTimer);
+      quietTimer = setTimeout(() => {
+        if (!state.failure && !state.fatal && !state.reading && !state.busy)
+          finish();
+      }, QUIET_FALLBACK_MS);
+    };
+    const off = attach.onEvent((kind) => {
+      if (kind === "failure" || kind === "fatal") return finish();
+      if (state.failure || state.fatal || state.reading) return finish();
+      if (kind === "output" || kind === "activity") armQuiet();
+    });
+    armQuiet();
+    capTimer = setTimeout(finish, READINESS_CAP_MS);
+  });
+}
+
+function waitForPostWriteExit(attach) {
+  const { state } = attach;
+  if (state.failure) return Promise.resolve(state.failure);
+  if (state.fatal)
+    return Promise.resolve({
+      status: "error",
+      exitCode: null,
+      exitSignal: null,
+      error: state.fatal,
+    });
+  return new Promise((resolve) => {
+    let timer;
+    const finish = (failure) => {
+      clearTimeout(timer);
+      off();
+      resolve(failure);
+    };
+    const off = attach.onEvent((kind) => {
+      if (state.failure) return finish(state.failure);
+      if (kind === "fatal")
+        finish({
+          status: "error",
+          exitCode: null,
+          exitSignal: null,
+          error: state.fatal,
+        });
+    });
+    timer = setTimeout(() => finish(null), POST_WRITE_LIVENESS_MS);
+  });
+}
+
+async function closeFailedTerminal(socket, identity) {
+  try {
+    await rpc(socket, randomUUID(), "terminal.close", {
+      threadId: identity.threadId,
+      terminalId: identity.terminalId,
+      deleteHistory: true,
+    });
+  } catch {
+    // Best-effort cleanup before the single retry.
+  }
+}
+
+async function writeCommand(socket, identity, command, pid) {
+  const payload = { ...identity, data: `${command}\r` };
+  if (pid) payload.expectedPid = pid;
+  try {
+    await rpc(socket, randomUUID(), "terminal.write", payload);
+  } catch {
+    throw new Error(
+      `Runner command was not acknowledged. Inspect the terminal before retrying (${identity.terminalId}).`,
+    );
+  }
+}
+
+// macOS can delay the shell behind Gatekeeper's scan of node-pty's spawn-helper.
+async function launchDarwin(socket, identity, { command, cwd }) {
+  let terminalId = identity.terminalId;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const current = { threadId: identity.threadId, terminalId };
+    const attach = createTerminalAttach(socket, current, cwd);
+    try {
+      await waitForSnapshot(attach);
+      if (!attach.state.failure && !attach.state.fatal)
+        await waitForReadiness(attach);
+      if (attach.state.fatal) throw new Error(attach.state.fatal);
+      if (attach.state.failure) {
+        const failure = attach.state.failure;
+        if (attempt === 1) {
+          attach.interrupt();
+          await closeFailedTerminal(socket, current);
+          terminalId = `issue-runner-${randomUUID()}`;
+          continue;
+        }
+        throw new Error(terminalFailure(terminalId, failure, "did not start"));
+      }
+      await writeCommand(socket, current, command, attach.state.pid);
+      const stopped = await waitForPostWriteExit(attach);
+      if (stopped)
+        throw new Error(
+          terminalFailure(
+            terminalId,
+            stopped,
+            "stopped after the command was sent; inspect the terminal before retrying",
+          ),
+        );
+      console.log(`Runner command sent to T3 terminal ${terminalId}.`);
+      return;
+    } finally {
+      attach.interrupt();
+      attach.dispose();
+    }
+  }
+}
+
 async function operateTerminal(socket, identity, { action, command, cwd }) {
   const { threadId, terminalId } = identity;
   if (action === "--read") return readTerminal(socket, identity);
+  if (process.platform === "darwin") {
+    await launchDarwin(socket, identity, { command, cwd });
+    return;
+  }
   const opened = await rpc(socket, "1", "terminal.open", {
     threadId,
     terminalId,

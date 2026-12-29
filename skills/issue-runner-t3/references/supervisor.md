@@ -37,6 +37,8 @@ Use the returned `<runnerTerminalId>` to inspect terminal output and subprocess 
 node "<referencesDirectory>/../scripts/launch-terminal.mjs" <supervisorThreadId> "<launchDirectory>" <projectKey> --read <runnerTerminalId>
 ```
 
+The read prints `history`, `status`, `exitCode`, `exitSignal`, `hasRunningSubprocess` and an optional `error`. Treat a `status` other than `running` as an immediate launch failure and report the lifecycle fields.
+
 Watch for CLI errors during the first 20 seconds after launch. If none appear, stop waiting and leave Runner running.
 
 ## Report completion and end the Run
