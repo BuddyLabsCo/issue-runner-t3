@@ -9,7 +9,7 @@ const record = (value) =>
   appendFileSync(process.env.RPC_LOG, `${JSON.stringify(value)}\n`);
 const mode = process.env.RPC_MODE;
 const rawSetTimeout = globalThis.setTimeout;
-const timeScale = Number(process.env.RPC_TIME_SCALE || 25);
+const timeScale = Number(process.env.RPC_TIME_SCALE || 12);
 globalThis.setTimeout = (callback, delay, ...args) =>
   rawSetTimeout(
     callback,
@@ -87,6 +87,13 @@ function configureSessionMode(terminals) {
       exitSignal: 0,
       hasRunningSubprocess: false,
     });
+  if (mode === "partial-observe")
+    Object.assign(terminal, {
+      status: "exited",
+      exitCode: 3,
+      exitSignal: 9,
+      hasRunningSubprocess: false,
+    });
   if (mode === "malformed-metadata") delete terminal.hasRunningSubprocess;
 }
 
@@ -104,7 +111,10 @@ function readTerminalMetadata() {
 }
 
 function terminalReceipt(tag, payload) {
-  if (mode === "reject-write" && tag === "terminal.write")
+  if (
+    (mode === "reject-write" && tag === "terminal.write") ||
+    (mode === "darwin-attach-rejected" && tag === "terminal.attach")
+  )
     return { _tag: "Failure", cause: [] };
   return {
     _tag: "Success",
@@ -121,18 +131,25 @@ function terminalReceipt(tag, payload) {
 
 let attachCount = 0;
 let activeAttach = null;
+let capPassed = false;
 
-function emitAttachEvent(attach, value) {
+function emitAttachEvents(attach, values) {
   if (!attach || activeAttach !== attach) return;
-  record({
-    streamEvent: value.type,
-    ...(value.type === "output" ? { data: value.data } : {}),
-  });
+  for (const value of values) {
+    record({
+      streamEvent: value.type,
+      ...(value.type === "output" ? { data: value.data } : {}),
+    });
+  }
   attach.send({
     _tag: "Chunk",
     requestId: attach.requestId,
-    values: [value],
+    values,
   });
+}
+
+function emitAttachEvent(attach, value) {
+  emitAttachEvents(attach, [value]);
 }
 
 function observeChunk(payload) {
@@ -142,55 +159,45 @@ function observeChunk(payload) {
     "runner-failed": "\x1b[31mStartup failed\x1b[0m\r\n",
     exited: "issue-runner-t3 run --project=demo --issue 42\r\n",
   };
-  return {
-    type: "snapshot",
-    snapshot: {
-      threadId: mode === "wrong-thread" ? "other-thread" : payload.threadId,
-      terminalId: mode === "wrong-terminal" ? "term-2" : payload.terminalId,
+  const snapshot = {
+    threadId: mode === "wrong-thread" ? "other-thread" : payload.threadId,
+    terminalId: mode === "wrong-terminal" ? "term-2" : payload.terminalId,
+    history: histories[mode] ?? "Running",
+  };
+  if (mode === "partial-observe") {
+    snapshot.history = "Partial";
+  } else {
+    Object.assign(snapshot, {
       status: exited ? "exited" : "running",
       exitCode: exited ? 0 : null,
       exitSignal: exited ? 0 : null,
-      history: histories[mode] ?? "Running",
-    },
-  };
+    });
+  }
+  return { type: "snapshot", snapshot };
 }
 
 function schedulePostWriteExit(payload, rejected) {
   if (mode !== "darwin-postwrite-exit" || rejected) return;
   const terminal = activeAttach;
   rawSetTimeout(() => {
-    emitAttachEvent(terminal, {
-      type: "exited",
-      threadId: payload.threadId,
-      terminalId: payload.terminalId,
-      exitCode: 0,
-      exitSignal: 0,
-    });
+    emitAttachEvents(terminal, [
+      {
+        type: "exited",
+        threadId: payload.threadId,
+        terminalId: payload.terminalId,
+        exitCode: 0,
+        exitSignal: 0,
+      },
+      {
+        type: "closed",
+        threadId: payload.threadId,
+        terminalId: payload.terminalId,
+      },
+    ]);
   }, 2);
 }
 
-function startAttach(webSocket, request, payload) {
-  attachCount += 1;
-  const terminal = {
-    requestId: request.id,
-    send: (message) => webSocket.respond(message),
-  };
-  activeAttach = terminal;
-  const snapshot = {
-    threadId: mode === "wrong-thread" ? "other-thread" : payload.threadId,
-    terminalId: mode === "wrong-terminal" ? "term-2" : payload.terminalId,
-    cwd: payload.cwd,
-    status: mode === "failed-open" ? "error" : "running",
-    pid: mode === "failed-open" ? null : 4241 + attachCount,
-    history: "",
-    exitCode: null,
-    exitSignal: null,
-  };
-  webSocket.respond({
-    _tag: "Chunk",
-    requestId: request.id,
-    values: [{ type: "snapshot", snapshot }],
-  });
+function scheduleAttachEvents(terminal, payload, count) {
   const event = (type, fields = {}) => ({
     type,
     threadId: payload.threadId,
@@ -199,26 +206,101 @@ function startAttach(webSocket, request, payload) {
   });
   const at = (ms, value) =>
     rawSetTimeout(() => emitAttachEvent(terminal, value), ms);
+  const atAll = (ms, values) =>
+    rawSetTimeout(() => emitAttachEvents(terminal, values), ms);
+  const output = (data) => event("output", { data });
+  const activity = (hasRunningSubprocess) =>
+    event("activity", { hasRunningSubprocess, label: "" });
+  const quiet = 3_000 / timeScale;
   const exitedEvent = event("exited", { exitCode: 0, exitSignal: 0 });
+  const busies = (ms) => at(ms, activity(true));
   if (mode === "darwin-prewrite-exit-once") {
-    if (attachCount === 1) at(2, exitedEvent);
-    else at(2, event("output", { data: "\x1b[?2004h" }));
-  } else if (mode === "darwin-prewrite-exit-twice") {
-    at(2, exitedEvent);
-  } else if (mode === "darwin-split-paste") {
-    at(1, event("output", { data: "\x1b[?2004l" }));
-    at(3, event("output", { data: "\x1b[?20" }));
-    at(5, event("output", { data: "04h" }));
-  } else if (mode === "darwin-quiet-fallback") {
-    at(5, event("output", { data: "$ " }));
-    at(10, event("activity", { hasRunningSubprocess: true, label: "" }));
-    at(20, event("output", { data: "work" }));
-    at(30, event("activity", { hasRunningSubprocess: false, label: "" }));
-  } else if (
-    !["failed-open", "wrong-thread", "wrong-terminal"].includes(mode)
-  ) {
-    at(2, event("output", { data: "\x1b[?2004h" }));
+    if (count === 1) at(2, exitedEvent);
+    else at(2, output("\x1b[?2004h"));
+    return;
   }
+  if (mode === "darwin-prewrite-exit-twice") {
+    at(2, exitedEvent);
+    return;
+  }
+  if (mode === "darwin-exited-then-closed") {
+    atAll(2, [
+      { ...exitedEvent, exitCode: 7, exitSignal: null },
+      event("closed"),
+    ]);
+    return;
+  }
+  if (mode === "darwin-split-paste") {
+    busies(1);
+    at(2, output("\x1b[?2004l"));
+    at(4, output("\x1b[?20"));
+    at(6, output("04h"));
+    at(quiet * 1.5, activity(false));
+    return;
+  }
+  if (mode === "darwin-history-paste") {
+    busies(1);
+    at(quiet * 1.5, activity(false));
+    return;
+  }
+  if (mode === "darwin-quiet-fallback") {
+    busies(quiet * 0.1);
+    at(quiet * 0.25, output("work"));
+    at(quiet * 1.5, activity(false));
+    at(quiet * 1.8, output("more work"));
+    at(quiet * 2.65, event("restarted"));
+    return;
+  }
+  if (
+    ![
+      "failed-open",
+      "wrong-thread",
+      "wrong-terminal",
+      "darwin-bad-cwd",
+    ].includes(mode)
+  )
+    at(2, output("\x1b[?2004h"));
+}
+
+function startAttach(webSocket, request, payload) {
+  attachCount += 1;
+  capPassed = false;
+  rawSetTimeout(() => {
+    capPassed = true;
+  }, 10_000 / timeScale);
+  const terminal = {
+    requestId: request.id,
+    send: (message) => webSocket.respond(message),
+  };
+  activeAttach = terminal;
+  const snapshot = {
+    threadId: mode === "wrong-thread" ? "other-thread" : payload.threadId,
+    terminalId: mode === "wrong-terminal" ? "term-2" : payload.terminalId,
+    cwd: mode === "darwin-bad-cwd" ? `${payload.cwd}-missing` : payload.cwd,
+    status: mode === "failed-open" ? "error" : "running",
+    pid: mode === "failed-open" ? null : 4241 + attachCount,
+    history: mode === "darwin-history-paste" ? "\x1b[?2004h$ " : "",
+    exitCode: null,
+    exitSignal: null,
+  };
+  webSocket.respond({
+    _tag: "Chunk",
+    requestId: request.id,
+    values: [{ type: "snapshot", snapshot }],
+  });
+  scheduleAttachEvents(terminal, payload, attachCount);
+}
+
+function respondAttach(socket, request, payload, exit) {
+  if (mode === "darwin-attach-rejected")
+    socket.respond({ _tag: "Exit", requestId: request.id, exit });
+  else if (mode === "darwin-attach-exit")
+    socket.respond({
+      _tag: "Exit",
+      requestId: request.id,
+      exit: { _tag: "Success", value: undefined },
+    });
+  else startAttach(socket, request, payload);
 }
 
 globalThis.WebSocket = class extends EventTarget {
@@ -246,6 +328,7 @@ globalThis.WebSocket = class extends EventTarget {
     record({
       ...request,
       ...(rejected ? { rejected: true } : {}),
+      ...(tag === "terminal.write" ? { afterCap: capPassed } : {}),
     });
     assert.ok(
       [
@@ -258,7 +341,7 @@ globalThis.WebSocket = class extends EventTarget {
       ].includes(tag),
     );
     if (tag === "terminal.attach") {
-      startAttach(this, request, payload);
+      respondAttach(this, request, payload, exit);
       return;
     }
     if (tag === "subscribeTerminalMetadata") {

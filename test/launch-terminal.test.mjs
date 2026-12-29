@@ -127,6 +127,13 @@ test("--read reports recent output and subprocess activity without operating the
       exitSignal: 0,
       hasRunningSubprocess: false,
     },
+    "partial-observe": {
+      history: "Partial",
+      status: "exited",
+      exitCode: 3,
+      exitSignal: 9,
+      hasRunningSubprocess: false,
+    },
   };
   for (const [mode, output] of Object.entries(expected)) {
     const result = run(["--read", terminalId], mode);
@@ -221,11 +228,20 @@ test("skill launcher sends the same Runner command on each operating system", as
       const { run, calls } = await fixture(t);
       const result = run(["--issue", "42"], "", platform);
       assert.equal(result.status, 0, result.stderr);
+      const messages = await calls();
+      const write = messages.find((call) => call.tag === "terminal.write");
       assert.equal(
-        (await calls()).find((call) => call.tag === "terminal.write").payload
-          .data,
+        write.payload.data,
         "issue-runner-t3 run --project=demo --issue 42\r",
       );
+      const tags = messages.filter((call) => call.tag).map((call) => call.tag);
+      if (platform === "darwin") {
+        assert.deepEqual(tags, ["terminal.attach", "terminal.write"]);
+        assert.equal(write.payload.expectedPid, 4242);
+      } else {
+        assert.deepEqual(tags, ["terminal.open", "terminal.write"]);
+        assert.equal("expectedPid" in write.payload, false);
+      }
     });
   }
 });
@@ -269,10 +285,29 @@ test("macOS launcher waits for bracketed paste readiness before writing with the
     outputs.map((call) => call.data),
     ["\x1b[?2004l", "\x1b[?20", "04h"],
   );
-  assert.ok(
-    messages.lastIndexOf(outputs.at(-1)) <
-      messages.findIndex((call) => call.tag === "terminal.write"),
+  const events = messages.filter((call) => call.streamEvent);
+  assert.deepEqual(
+    events.map((call) => call.streamEvent),
+    ["activity", "output", "output", "output"],
   );
+  const writeIndex = messages.findIndex(
+    (call) => call.tag === "terminal.write",
+  );
+  assert.ok(messages.indexOf(outputs.at(-1)) < writeIndex);
+});
+
+test("macOS launcher accepts bracketed paste readiness from snapshot history", async (t) => {
+  const { run, calls } = await fixture(t);
+  const result = run(["--issue", "42"], "darwin-history-paste", "darwin");
+  assert.equal(result.status, 0, result.stderr);
+  const messages = await calls();
+  const events = messages.filter((call) => call.streamEvent);
+  assert.deepEqual(
+    events.map((call) => call.streamEvent),
+    ["activity"],
+  );
+  const write = messages.find((call) => call.tag === "terminal.write");
+  assert.equal(write.payload.expectedPid, 4242);
 });
 
 test("macOS launcher waits for a quiet idle shell when bracketed paste is unavailable", async (t) => {
@@ -283,16 +318,15 @@ test("macOS launcher waits for a quiet idle shell when bracketed paste is unavai
   const events = messages.filter((call) => call.streamEvent);
   assert.deepEqual(
     events.map((call) => call.streamEvent),
-    ["output", "activity", "output", "activity"],
+    ["activity", "output", "activity", "output", "restarted"],
   );
-  assert.ok(
-    messages.lastIndexOf(events.at(-1)) <
-      messages.findIndex((call) => call.tag === "terminal.write"),
-  );
-  assert.equal(
-    messages.find((call) => call.tag === "terminal.write").payload.expectedPid,
-    4242,
-  );
+  const write = messages.find((call) => call.tag === "terminal.write");
+  assert.equal(write.payload.expectedPid, 4242);
+  const writeIndex = messages.indexOf(write);
+  assert.ok(messages.indexOf(events[2]) < writeIndex);
+  assert.ok(messages.indexOf(events[3]) < writeIndex);
+  assert.ok(messages.indexOf(events[4]) < writeIndex);
+  assert.equal(write.afterCap, false);
 });
 
 test("macOS launcher retries once with a fresh Terminal when the shell exits before the command is written", async (t) => {
@@ -342,6 +376,51 @@ test("macOS launcher fails loudly when the shell keeps exiting before the comman
   assert.ok(result.stderr.includes(second));
 });
 
+test("macOS launcher preserves exited lifecycle details when closed follows", async (t) => {
+  const { run, calls } = await fixture(t);
+  const result = run(["--issue", "42"], "darwin-exited-then-closed", "darwin");
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  const messages = await calls();
+  assert.equal(
+    messages.filter((call) => call.tag === "terminal.attach").length,
+    2,
+  );
+  assert.equal(
+    messages.filter((call) => call.tag === "terminal.close").length,
+    1,
+  );
+  assert.equal(
+    messages.filter((call) => call.tag === "terminal.write").length,
+    0,
+  );
+  assert.match(result.stderr, /status exited/);
+  assert.match(result.stderr, /exitCode 7/);
+  assert.match(result.stderr, /exitSignal null/);
+});
+
+test("macOS launcher treats attach rejection or pre-snapshot Exit as fatal", async (t) => {
+  for (const [mode, pattern] of [
+    ["darwin-attach-rejected", /rejected terminal attach/i],
+    ["darwin-attach-exit", /did not acknowledge terminal attach/i],
+  ]) {
+    await t.test(mode, async (t) => {
+      const { run, calls } = await fixture(t);
+      const result = run(["--issue", "42"], mode, "darwin");
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, pattern);
+      const messages = await calls();
+      assert.equal(
+        messages.filter((call) => call.tag === "terminal.attach").length,
+        1,
+      );
+      assert.ok(!messages.some((call) => call.tag === "terminal.close"));
+      assert.ok(!messages.some((call) => call.tag === "terminal.write"));
+    });
+  }
+});
+
 test("macOS launcher fails loudly when the shell exits after the command is written", async (t) => {
   const { run, calls } = await fixture(t);
   const result = run(["--issue", "42"], "darwin-postwrite-exit", "darwin");
@@ -365,6 +444,7 @@ test("macOS launcher stops when T3 attaches the wrong thread or fails to start t
   for (const [mode, attaches] of [
     ["wrong-thread", 1],
     ["failed-open", 2],
+    ["darwin-bad-cwd", 1],
   ]) {
     await t.test(mode, async (t) => {
       const { run, calls } = await fixture(t);
@@ -376,6 +456,8 @@ test("macOS launcher stops when T3 attaches the wrong thread or fails to start t
         attaches,
       );
       assert.ok(!messages.some((call) => call.tag === "terminal.write"));
+      if (mode === "darwin-bad-cwd")
+        assert.match(result.stderr, /expected terminal/);
     });
   }
 });

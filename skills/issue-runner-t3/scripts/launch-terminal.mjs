@@ -17,6 +17,14 @@ const positiveInteger = (value) =>
 const positivePid = (value) =>
   Number.isInteger(value) && value > 0 ? value : null;
 
+function sameCwd(actual, expected) {
+  try {
+    return realpathSync(actual) === expected;
+  } catch {
+    return false;
+  }
+}
+
 const safeId = (value) => /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value ?? "");
 
 function lineEditorReading(text, previous) {
@@ -213,6 +221,79 @@ function terminalOperation(projectKey, selector) {
   };
 }
 
+function applyAttachValue(state, value, identity, cwd) {
+  if (!value || typeof value !== "object") return;
+  if (value.type === "snapshot") {
+    const snapshot = value.snapshot;
+    if (
+      snapshot?.threadId !== identity.threadId ||
+      snapshot.terminalId !== identity.terminalId ||
+      typeof snapshot.cwd !== "string" ||
+      !sameCwd(snapshot.cwd, cwd)
+    ) {
+      state.fatal = "T3 did not open the expected terminal.";
+      return "fatal";
+    }
+    state.snapshot = snapshot;
+    state.pid = positivePid(snapshot.pid);
+    if (snapshot.status !== "running") {
+      if (snapshot.status === "exited" || snapshot.status === "error") {
+        state.failure = {
+          status: snapshot.status,
+          exitCode: snapshot.exitCode ?? null,
+          exitSignal: snapshot.exitSignal ?? null,
+          ...(snapshot.error ? { error: snapshot.error } : {}),
+        };
+        return "failure";
+      }
+      state.fatal = "T3 did not open the expected terminal.";
+      return "fatal";
+    }
+    if (typeof snapshot.history === "string") {
+      state.reading = lineEditorReading(snapshot.history, false);
+      state.carry = snapshot.history.slice(-(BRACKETED_PASTE_ON.length - 1));
+    }
+    return "snapshot";
+  }
+  if (value.type === "output") {
+    if (typeof value.data !== "string") return;
+    const text = state.carry + value.data;
+    state.carry = text.slice(-(BRACKETED_PASTE_ON.length - 1));
+    state.reading = lineEditorReading(text, state.reading);
+    return "output";
+  }
+  if (value.type === "activity") {
+    if (typeof value.hasRunningSubprocess !== "boolean") return;
+    state.busy = value.hasRunningSubprocess;
+    return "activity";
+  }
+  if (value.type === "exited") {
+    state.failure ??= {
+      status: "exited",
+      exitCode: value.exitCode ?? null,
+      exitSignal: value.exitSignal ?? null,
+    };
+    return "failure";
+  }
+  if (value.type === "closed") {
+    state.failure ??= {
+      status: "closed",
+      exitCode: null,
+      exitSignal: null,
+    };
+    return "failure";
+  }
+  if (value.type === "error") {
+    state.failure ??= {
+      status: "error",
+      exitCode: null,
+      exitSignal: null,
+      ...(value.message ? { error: value.message } : {}),
+    };
+    return "failure";
+  }
+}
+
 function createTerminalAttach(socket, identity, cwd) {
   const requestId = randomUUID();
   const state = {
@@ -229,74 +310,7 @@ function createTerminalAttach(socket, identity, cwd) {
   const emit = (kind) => {
     for (const listener of [...listeners]) listener(kind);
   };
-  const apply = (value) => {
-    if (!value || typeof value !== "object") return;
-    if (value.type === "snapshot") {
-      const snapshot = value.snapshot;
-      if (
-        snapshot?.threadId !== identity.threadId ||
-        snapshot.terminalId !== identity.terminalId ||
-        typeof snapshot.cwd !== "string" ||
-        realpathSync(snapshot.cwd) !== cwd
-      ) {
-        state.fatal = "T3 did not open the expected terminal.";
-        return "fatal";
-      }
-      state.snapshot = snapshot;
-      state.pid = positivePid(snapshot.pid);
-      if (snapshot.status !== "running") {
-        if (snapshot.status === "exited" || snapshot.status === "error") {
-          state.failure = {
-            status: snapshot.status,
-            exitCode: snapshot.exitCode ?? null,
-            exitSignal: snapshot.exitSignal ?? null,
-            ...(snapshot.error ? { error: snapshot.error } : {}),
-          };
-          return "failure";
-        }
-        state.fatal = "T3 did not open the expected terminal.";
-        return "fatal";
-      }
-      if (typeof snapshot.history === "string") {
-        state.reading = lineEditorReading(snapshot.history, false);
-        state.carry = snapshot.history.slice(-(BRACKETED_PASTE_ON.length - 1));
-      }
-      return "snapshot";
-    }
-    if (value.type === "output") {
-      if (typeof value.data !== "string") return;
-      const text = state.carry + value.data;
-      state.carry = text.slice(-(BRACKETED_PASTE_ON.length - 1));
-      state.reading = lineEditorReading(text, state.reading);
-      return "output";
-    }
-    if (value.type === "activity") {
-      if (typeof value.hasRunningSubprocess !== "boolean") return;
-      state.busy = value.hasRunningSubprocess;
-      return "activity";
-    }
-    if (value.type === "exited") {
-      state.failure = {
-        status: "exited",
-        exitCode: value.exitCode ?? null,
-        exitSignal: value.exitSignal ?? null,
-      };
-      return "failure";
-    }
-    if (value.type === "closed") {
-      state.failure = { status: "closed", exitCode: null, exitSignal: null };
-      return "failure";
-    }
-    if (value.type === "error") {
-      state.failure = {
-        status: "error",
-        exitCode: null,
-        exitSignal: null,
-        ...(value.message ? { error: value.message } : {}),
-      };
-      return "failure";
-    }
-  };
+  const apply = (value) => applyAttachValue(state, value, identity, cwd);
   const abort = new AbortController();
   const listenerOptions = { signal: abort.signal };
   socket.addEventListener(
@@ -313,19 +327,38 @@ function createTerminalAttach(socket, identity, cwd) {
       if (message?.requestId !== requestId) return;
       const kinds = new Set();
       if (message._tag === "Chunk") {
-        for (const value of message.values ?? []) {
-          const kind = apply(value);
-          if (kind) kinds.add(kind);
+        if (!Array.isArray(message.values)) {
+          state.fatal ??= "T3 sent an invalid Terminal event.";
+          kinds.add("fatal");
+        } else {
+          for (const value of message.values) {
+            let kind;
+            try {
+              kind = apply(value);
+            } catch {
+              state.fatal ??= "T3 sent an invalid Terminal event.";
+              kind = "fatal";
+            }
+            if (kind) kinds.add(kind);
+          }
         }
       } else if (message._tag === "Exit" && !state.ended) {
         state.ended = true;
         if (!state.failure && !state.fatal) {
-          state.failure = {
-            status: "closed",
-            exitCode: null,
-            exitSignal: null,
-          };
-          kinds.add("failure");
+          if (!state.snapshot || message.exit?._tag !== "Success") {
+            state.fatal =
+              message.exit?._tag === "Failure"
+                ? "T3 rejected terminal attach."
+                : "T3 did not acknowledge terminal attach.";
+            kinds.add("fatal");
+          } else {
+            state.failure = {
+              status: "closed",
+              exitCode: null,
+              exitSignal: null,
+            };
+            kinds.add("failure");
+          }
         }
       }
       for (const kind of kinds) emit(kind);
